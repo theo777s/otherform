@@ -26,7 +26,7 @@ brew install --cask theo777s/tap/otherform
 
 ### Direct Download
 
-1. Download `Otherform-2.0.0-arm64.dmg` from [GitHub Releases](https://github.com/theo777s/otherform/releases/latest).
+1. Download the `.dmg` from the [latest GitHub release](https://github.com/theo777s/otherform/releases/latest).
 2. Drag **Otherform** down into **Applications**.
 3. Launch **Otherform** from Applications.
 
