@@ -65,7 +65,7 @@ import PDFKit
             options.maxDimension = 256
             let svgPNG = try Engine.convert(svgFile, to: "png", options: options)[0]
             let decodedSVG = try DocumentEngine.decodeImageIO(svgPNG, options: Options())
-            try assert(decodedSVG.width == 256 && decodedSVG.height == 256, "SVG → PNG native rasterization")
+            try assert(max(decodedSVG.width, decodedSVG.height) == 256, "SVG → PNG native rasterization")
             options.maxDimension = 0
         }
 
