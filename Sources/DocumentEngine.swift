@@ -1,0 +1,545 @@
+import Foundation
+import AppKit
+import ImageIO
+import PDFKit
+import CoreText
+import Vision
+
+enum DocumentEngine {
+    // MARK: - Image decoding & SVG rasterization
+
+    static func decodeImage(_ input: URL, options: Options, workspace: URL, cancellation: Cancellation) throws -> CGImage {
+        let ext = input.pathExtension.lowercased()
+        if ext == "svg" {
+            return try rasterizeSVG(input, options: options)
+        }
+        if ext == "webp", CGImageSourceCreateWithURL(input as CFURL, nil) == nil, let dwebp = Engine.tool("dwebp") {
+            let intermediate = workspace.appendingPathComponent("decoded.png")
+            try Engine.run(dwebp, [input.path, "-o", intermediate.path], workspace: workspace, cancellation: cancellation)
+            return try decodeImageIO(intermediate, options: options)
+        }
+        return try decodeImageIO(input, options: options)
+    }
+
+    static func decodeImageIO(_ input: URL, options: Options) throws -> CGImage {
+        guard let source = CGImageSourceCreateWithURL(input as CFURL, nil) else {
+            throw OtherformError("macOS cannot decode this image. The file may be damaged or use an unsupported codec.")
+        }
+        let frames = CGImageSourceGetCount(source)
+        if frames > 1 && !options.firstFrame {
+            throw OtherformError("This image has \(frames) frames/pages. Enable 'First frame only' to convert only its first frame.")
+        }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
+        let width = properties[kCGImagePropertyPixelWidth] as? Int ?? 4096
+        let height = properties[kCGImagePropertyPixelHeight] as? Int ?? 4096
+        let maxSize = options.maxDimension > 0 ? options.maxDimension : max(width, height)
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxSize,
+            kCGImageSourceShouldCacheImmediately: false
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) else {
+            throw OtherformError("Could not decode the image pixels.")
+        }
+        return image
+    }
+
+    static func rasterizeSVG(_ input: URL, options: Options) throws -> CGImage {
+        guard let nsImage = NSImage(contentsOf: input) else {
+            throw OtherformError("Could not decode this SVG file.")
+        }
+        let natural = nsImage.size
+        let baseW = natural.width > 0 ? natural.width : 512
+        let baseH = natural.height > 0 ? natural.height : 512
+        let targetMax: Double = options.maxDimension > 0 ? Double(options.maxDimension) : max(1024, max(baseW, baseH) * 2)
+        let scale = targetMax / max(baseW, baseH)
+        let width = max(1, min(16384, Int(ceil(baseW * scale))))
+        let height = max(1, min(16384, Int(ceil(baseH * scale))))
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw OtherformError("Could not allocate canvas for SVG rasterization.")
+        }
+
+        let graphicsContext = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = graphicsContext
+        ctx.interpolationQuality = .high
+        nsImage.draw(
+            in: NSRect(x: 0, y: 0, width: width, height: height),
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1.0
+        )
+        NSGraphicsContext.restoreGraphicsState()
+
+        guard let rendered = ctx.makeImage() else {
+            throw OtherformError("SVG rasterization failed.")
+        }
+        return rendered
+    }
+
+    // MARK: - Image encoding
+
+    private static func hasAlpha(_ image: CGImage) -> Bool {
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: return false
+        default: return true
+        }
+    }
+
+    static func saveImage(_ image: CGImage, to url: URL, target: String, options: Options, workspace: URL? = nil, cancellation: Cancellation = Cancellation()) throws {
+        if target == "webp", let cwebp = Engine.tool("cwebp"), let workspace {
+            let intermediate = workspace.appendingPathComponent("webp-src-\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: intermediate) }
+            try saveImageIO(image, to: intermediate, target: "png", options: options)
+            try Engine.run(cwebp, ["-quiet", "-q", String(options.quality), intermediate.path, "-o", url.path], workspace: workspace, cancellation: cancellation)
+            return
+        }
+        if target == "avif", !Engine.writableImages.contains("avif"), let ffmpeg = Engine.tool("ffmpeg"), let workspace {
+            let intermediate = workspace.appendingPathComponent("avif-src-\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: intermediate) }
+            let flattened = try flattenWhiteIfNeeded(image, forceOpaque: true)
+            try saveImageIO(flattened, to: intermediate, target: "png", options: options)
+            try Engine.run(
+                ffmpeg,
+                ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", intermediate.path, "-frames:v", "1", "-c:v", "libsvtav1", "-crf", String(max(12, 63 - options.quality / 2)), "-preset", "8", "-pix_fmt", "yuv420p", url.path],
+                workspace: workspace,
+                cancellation: cancellation
+            )
+            return
+        }
+        try saveImageIO(image, to: url, target: target, options: options)
+    }
+
+    private static func flattenWhiteIfNeeded(_ image: CGImage, forceOpaque: Bool) throws -> CGImage {
+        if !forceOpaque && !hasAlpha(image) { return image }
+        if forceOpaque && !hasAlpha(image) { return image }
+        guard let context = CGContext(
+            data: nil,
+            width: image.width,
+            height: image.height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else {
+            throw OtherformError("Could not allocate opaque image buffer.")
+        }
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return context.makeImage() ?? image
+    }
+
+    static func saveImageIO(_ image: CGImage, to url: URL, target: String, options: Options) throws {
+        guard let type = Engine.imageTypes[target],
+              let dest = CGImageDestinationCreateWithURL(url as CFURL, type as CFString, 1, nil) else {
+            throw OtherformError("This macOS version cannot write \(target.uppercased()).")
+        }
+        var final = image
+        if target == "ico" {
+            let size = [16, 32, 64, 128, 256].first(where: { $0 >= max(image.width, image.height) }) ?? 256
+            guard let ctx = CGContext(
+                data: nil,
+                width: size,
+                height: size,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                throw OtherformError("Cannot allocate icon canvas.")
+            }
+            let ratio = min(Double(size) / Double(image.width), Double(size) / Double(image.height))
+            let w = Double(image.width) * ratio
+            let h = Double(image.height) * ratio
+            ctx.interpolationQuality = .high
+            ctx.draw(image, in: CGRect(x: (Double(size) - w) / 2, y: (Double(size) - h) / 2, width: w, height: h))
+            final = ctx.makeImage() ?? image
+        } else if ["jpg", "bmp", "jp2"].contains(target), hasAlpha(image) {
+            final = try flattenWhiteIfNeeded(image, forceOpaque: true)
+        }
+        CGImageDestinationAddImage(dest, final, [kCGImageDestinationLossyCompressionQuality: Double(options.quality) / 100.0] as CFDictionary)
+        if !CGImageDestinationFinalize(dest) {
+            throw OtherformError("The image encoder could not finish writing the output.")
+        }
+    }
+
+    static func convertImage(_ input: URL, to target: String, options: Options, workspace: URL, cancellation: Cancellation, output: URL) throws {
+        let decoded = try decodeImage(input, options: options, workspace: workspace, cancellation: cancellation)
+        if target == "txt" {
+            let text = try recognizeText(in: decoded, cancellation: cancellation)
+            guard !text.isEmpty else {
+                throw OtherformError("No readable text was detected in this image.")
+            }
+            try text.write(to: output, atomically: false, encoding: .utf8)
+            return
+        }
+        if target == "pdf" {
+            var mediaBox = CGRect(x: 0, y: 0, width: decoded.width, height: decoded.height)
+            guard let consumer = CGDataConsumer(url: output as CFURL),
+                  let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+                throw OtherformError("Cannot create PDF.")
+            }
+            context.beginPDFPage(nil)
+            context.draw(decoded, in: mediaBox)
+            context.endPDFPage()
+            context.closePDF()
+            return
+        }
+        try saveImage(decoded, to: output, target: target, options: options, workspace: workspace, cancellation: cancellation)
+    }
+
+    // MARK: - Vision Neural Engine OCR (100% Local, Normalized sRGB, Crash-Proof)
+
+    private static func normalizeForOCR(_ image: CGImage) throws -> CGImage {
+        let maxSide = 2560.0
+        let w = Double(image.width), h = Double(image.height)
+        guard w > 0, h > 0 else { throw OtherformError("Image has invalid dimensions for OCR.") }
+        let scale = max(w, h) > maxSide ? maxSide / max(w, h) : 1.0
+        let outW = max(1, Int(round(w * scale)))
+        let outH = max(1, Int(round(h * scale)))
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: outW,
+                height: outH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+              ) else {
+            throw OtherformError("Could not allocate sRGB image buffer for OCR.")
+        }
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+        guard let normalized = ctx.makeImage() else {
+            throw OtherformError("Failed to prepare image for OCR.")
+        }
+        return normalized
+    }
+
+    static func recognizeText(in image: CGImage, cancellation: Cancellation) throws -> String {
+        try cancellation.check()
+        return try autoreleasepool {
+            let normalized = try normalizeForOCR(image)
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+            request.automaticallyDetectsLanguage = true
+            let handler = VNImageRequestHandler(cgImage: normalized, options: [:])
+            try handler.perform([request])
+            let observations = request.results ?? []
+            return observations
+                .compactMap { $0.topCandidates(1).first?.string }
+                .joined(separator: "\n")
+        }
+    }
+
+    // MARK: - PDF (Pure CoreGraphics CGPDFDocument + autoreleasepool + Vision OCR fallback)
+
+    static func convertPDF(_ input: URL, to target: String, options: Options, workspace: URL, cancellation: Cancellation, progress: @escaping (Double) -> Void) throws -> [(URL, String)] {
+        guard let cgDoc = CGPDFDocument(input as CFURL), cgDoc.isUnlocked, cgDoc.numberOfPages > 0 else {
+            throw OtherformError("Cannot open this PDF; it may be damaged or password protected.")
+        }
+        let pageCount = cgDoc.numberOfPages
+
+        if target == "txt" {
+            let out = workspace.appendingPathComponent("converted.txt")
+            if let pdf = PDFDocument(url: input),
+               let text = pdf.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                try (pdf.string ?? text).write(to: out, atomically: false, encoding: .utf8)
+                return [(out, "")]
+            }
+            // Scanned PDF fallback: Apple Vision OCR page-by-page
+            let end = options.lastPage == 0 ? pageCount : min(options.lastPage, pageCount)
+            guard options.firstPage > 0, end >= options.firstPage else {
+                throw OtherformError("PDF page range must lie within 1–\(pageCount).")
+            }
+            var pageTexts: [String] = []
+            for n in options.firstPage...end {
+                try cancellation.check()
+                try autoreleasepool {
+                    guard let page = cgDoc.page(at: n) else { return }
+                    let rendered = try renderCGPDFPage(page, dpi: max(options.dpi, 150))
+                    let text = try recognizeText(in: rendered, cancellation: cancellation)
+                    if !text.isEmpty { pageTexts.append(text) }
+                }
+                progress(Double(n - options.firstPage + 1) / Double(end - options.firstPage + 1) * 0.95)
+            }
+            let combined = pageTexts.joined(separator: "\n\n")
+            guard !combined.isEmpty else {
+                throw OtherformError("No extractable or OCR-readable text was found in this PDF.")
+            }
+            try combined.write(to: out, atomically: false, encoding: .utf8)
+            return [(out, "")]
+        }
+
+        let end = options.lastPage == 0 ? pageCount : options.lastPage
+        guard options.firstPage > 0, end >= options.firstPage, end <= pageCount else {
+            throw OtherformError("PDF page range must lie within 1–\(pageCount).")
+        }
+        var staged: [(URL, String)] = []
+        for n in options.firstPage...end {
+            try cancellation.check()
+            try autoreleasepool {
+                guard let page = cgDoc.page(at: n) else {
+                    throw OtherformError("Could not read PDF page \(n).")
+                }
+                let image = try renderCGPDFPage(page, dpi: options.dpi)
+                let p = workspace.appendingPathComponent("page-\(n)." + target)
+                try saveImage(image, to: p, target: target, options: options, workspace: workspace, cancellation: cancellation)
+                staged.append((p, "-page-\(n)"))
+            }
+            progress(Double(n - options.firstPage + 1) / Double(end - options.firstPage + 1) * 0.95)
+        }
+        return staged
+    }
+
+    private static func renderCGPDFPage(_ page: CGPDFPage, dpi: Int) throws -> CGImage {
+        let box = page.getBoxRect(.mediaBox)
+        let angle = page.rotationAngle % 360
+        let rotated = (abs(angle) == 90 || abs(angle) == 270)
+        let pageW = rotated ? box.height : box.width
+        let pageH = rotated ? box.width : box.height
+        let scale = Double(dpi) / 72.0
+        let width = Int(ceil(pageW * scale))
+        let height = Int(ceil(pageH * scale))
+        guard width > 0, height > 0, width <= 32768, height <= 32768, Double(width) * Double(height) <= 100_000_000 else {
+            throw OtherformError("PDF page is too large at this DPI. Choose a lower DPI.")
+        }
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw OtherformError("Not enough memory to render the PDF page.")
+        }
+        let targetRect = CGRect(x: 0, y: 0, width: width, height: height)
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(targetRect)
+        let transform = page.getDrawingTransform(.mediaBox, rect: targetRect, rotate: 0, preserveAspectRatio: true)
+        context.concatenate(transform)
+        context.drawPDFPage(page)
+        guard let image = context.makeImage() else {
+            throw OtherformError("PDF rendering failed.")
+        }
+        return image
+    }
+
+    // MARK: - Text, Markdown & Office Documents
+
+    static func convertDocument(_ input: URL, to target: String, workspace: URL, cancellation: Cancellation, output: URL) throws -> [(URL, String)] {
+        let ext = input.pathExtension.lowercased()
+        if Engine.officeInputs.contains(ext), let office = Engine.tool("soffice") {
+            let profile = workspace.appendingPathComponent("office-profile").absoluteString
+            try Engine.run(
+                office,
+                ["-env:UserInstallation=" + profile, "--headless", "--convert-to", target, "--outdir", workspace.path, input.path],
+                workspace: workspace,
+                cancellation: cancellation
+            )
+            let result = workspace.appendingPathComponent(input.deletingPathExtension().lastPathComponent + "." + target)
+            guard FileManager.default.fileExists(atPath: result.path) else {
+                throw OtherformError("LibreOffice did not produce the requested output.")
+            }
+            return [(result, "")]
+        }
+
+        // Handle Markdown input by compiling to clean HTML first
+        var effectiveInput = input
+        if ext == "md" || ext == "markdown" {
+            let mdText = try DataEngine.loadUTF8(input)
+            if target == "md" {
+                try mdText.write(to: output, atomically: false, encoding: .utf8)
+                return [(output, "")]
+            }
+            let html = markdownToHTML(mdText, title: input.deletingPathExtension().lastPathComponent)
+            if target == "html" {
+                try html.write(to: output, atomically: false, encoding: .utf8)
+                return [(output, "")]
+            }
+            let tempHTML = workspace.appendingPathComponent("markdown.html")
+            try html.write(to: tempHTML, atomically: false, encoding: .utf8)
+            effectiveInput = tempHTML
+        }
+
+        if target == "md" {
+            let plainURL = workspace.appendingPathComponent("plain.txt")
+            try Engine.run(
+                URL(fileURLWithPath: "/usr/bin/textutil"),
+                ["-noload", "-nostore", "-convert", "txt", "-stdout", "--", effectiveInput.path],
+                workspace: workspace,
+                cancellation: cancellation,
+                stdout: plainURL
+            )
+            try FileManager.default.moveItem(at: plainURL, to: output)
+            return [(output, "")]
+        }
+
+        let textTarget = target == "pdf" ? "rtf" : target
+        let textOutput = target == "pdf" ? workspace.appendingPathComponent("document.rtf") : output
+        try Engine.run(
+            URL(fileURLWithPath: "/usr/bin/textutil"),
+            ["-noload", "-nostore", "-convert", textTarget, "-stdout", "--", effectiveInput.path],
+            workspace: workspace,
+            cancellation: cancellation,
+            stdout: textOutput
+        )
+        if target == "pdf" {
+            try textPDF(textOutput, output: output, cancellation: cancellation)
+        }
+        return [(output, "")]
+    }
+
+    static func textPDF(_ rtf: URL, output: URL, cancellation: Cancellation) throws {
+        let attributed = try NSAttributedString(
+            data: Data(contentsOf: rtf),
+            options: [.documentType: NSAttributedString.DocumentType.rtf],
+            documentAttributes: nil
+        )
+        let setter = CTFramesetterCreateWithAttributedString(attributed)
+        var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let consumer = CGDataConsumer(url: output as CFURL),
+              let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            throw OtherformError("Cannot create document PDF.")
+        }
+        defer { context.closePDF() }
+        let path = CGPath(rect: CGRect(x: 48, y: 48, width: 516, height: 696), transform: nil)
+        var offset = 0
+        repeat {
+            try cancellation.check()
+            context.beginPDFPage(nil)
+            let frame = CTFramesetterCreateFrame(setter, CFRange(location: offset, length: 0), path, nil)
+            CTFrameDraw(frame, context)
+            let visible = CTFrameGetVisibleStringRange(frame)
+            context.endPDFPage()
+            if attributed.length > 0 && visible.length == 0 {
+                throw OtherformError("Document text could not fit on a PDF page.")
+            }
+            offset += visible.length
+        } while offset < attributed.length
+    }
+
+    // MARK: - Lightweight Markdown → HTML
+
+    private static func escapeHTML(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    private static func inlineMarkdown(_ line: String) -> String {
+        var s = escapeHTML(line)
+        let patterns: [(String, String)] = [
+            ("`([^`]+)`", "<code>$1</code>"),
+            ("\\*\\*([^*]+)\\*\\*", "<strong>$1</strong>"),
+            ("__([^_]+)__", "<strong>$1</strong>"),
+            ("\\*([^*]+)\\*", "<em>$1</em>"),
+            ("_([^_]+)_", "<em>$1</em>"),
+            ("\\[([^\\]]+)\\]\\(([^)]+)\\)", "<a href=\"$2\">$1</a>")
+        ]
+        for (pattern, template) in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(s.startIndex..., in: s)
+                s = regex.stringByReplacingMatches(in: s, range: range, withTemplate: template)
+            }
+        }
+        return s
+    }
+
+    static func markdownToHTML(_ markdown: String, title: String) -> String {
+        let lines = markdown.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        var body = ""
+        var inCode = false
+        var inUL = false
+        var inOL = false
+
+        func closeLists() {
+            if inUL { body += "</ul>\n"; inUL = false }
+            if inOL { body += "</ol>\n"; inOL = false }
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                closeLists()
+                if inCode { body += "</code></pre>\n"; inCode = false }
+                else { body += "<pre><code>"; inCode = true }
+                continue
+            }
+            if inCode {
+                body += escapeHTML(line) + "\n"
+                continue
+            }
+            if trimmed.isEmpty {
+                closeLists()
+                continue
+            }
+            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+                closeLists()
+                body += "<hr>\n"
+                continue
+            }
+            if trimmed.hasPrefix("#") {
+                closeLists()
+                let hashes = trimmed.prefix { $0 == "#" }
+                let level = min(6, hashes.count)
+                let content = String(trimmed.dropFirst(level)).trimmingCharacters(in: .whitespaces)
+                body += "<h\(level)>\(inlineMarkdown(content))</h\(level)>\n"
+                continue
+            }
+            if trimmed.hasPrefix("> ") {
+                closeLists()
+                body += "<blockquote>\(inlineMarkdown(String(trimmed.dropFirst(2))))</blockquote>\n"
+                continue
+            }
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                if inOL { body += "</ol>\n"; inOL = false }
+                if !inUL { body += "<ul>\n"; inUL = true }
+                body += "<li>\(inlineMarkdown(String(trimmed.dropFirst(2))))</li>\n"
+                continue
+            }
+            if let dotIdx = trimmed.firstIndex(of: "."),
+               trimmed[..<dotIdx].allSatisfy(\.isNumber),
+               !trimmed[..<dotIdx].isEmpty,
+               trimmed.index(after: dotIdx) < trimmed.endIndex,
+               trimmed[trimmed.index(after: dotIdx)] == " " {
+                if inUL { body += "</ul>\n"; inUL = false }
+                if !inOL { body += "<ol>\n"; inOL = true }
+                let content = String(trimmed[trimmed.index(dotIdx, offsetBy: 2)...])
+                body += "<li>\(inlineMarkdown(content))</li>\n"
+                continue
+            }
+            closeLists()
+            body += "<p>\(inlineMarkdown(line))</p>\n"
+        }
+        if inCode { body += "</code></pre>\n" }
+        closeLists()
+
+        return """
+        <!doctype html>
+        <html lang="en"><head><meta charset="utf-8"><title>\(escapeHTML(title))</title>
+        <style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:720px;margin:32px auto;padding:0 20px;line-height:1.6;color:#111}pre{background:#f4f4f5;padding:12px 16px;border-radius:8px;overflow:auto}code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:0.9em}blockquote{border-left:3px solid #d4d4d8;margin:12px 0;padding-left:14px;color:#52525b}</style>
+        </head><body>
+        \(body)
+        </body></html>
+        """
+    }
+}

@@ -1,0 +1,4 @@
+#!/bin/zsh
+set -eu
+ROOT=${0:A:h}
+exec "$ROOT/dist/Otherform.app/Contents/MacOS/Otherform" --cli "$@"

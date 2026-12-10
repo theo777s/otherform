@@ -1,0 +1,35 @@
+#!/bin/zsh
+set -eu
+ROOT=${0:A:h}
+export TMPDIR="$ROOT/build/tmp/"
+mkdir -p "$TMPDIR" "$ROOT/build/module-cache"
+APP="$ROOT/dist/Otherform.app"
+"$ROOT/scripts/build_icon.sh"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/tools" "$APP/Contents/PlugIns/OtherformFinder.appex/Contents/MacOS"
+python3 "$ROOT/scripts/package.py"
+ENGINE_SRCS=(
+  "$ROOT/Sources/Engine.swift"
+  "$ROOT/Sources/DataEngine.swift"
+  "$ROOT/Sources/DocumentEngine.swift"
+  "$ROOT/Sources/MediaEngine.swift"
+)
+swiftc -swift-version 5 -O -module-cache-path "$ROOT/build/module-cache" -target arm64-apple-macosx14.0 \
+  "${ENGINE_SRCS[@]}" "$ROOT/Sources/Updater.swift" "$ROOT/Sources/App.swift" \
+  -o "$APP/Contents/MacOS/Otherform"
+cp "$ROOT/Assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+if [[ -f "$ROOT/Assets/AppIcon-Dark.icns" ]]; then
+  cp "$ROOT/Assets/AppIcon-Dark.icns" "$APP/Contents/Resources/AppIcon-Dark.icns"
+fi
+if [[ -d "$ROOT/Assets/AppIcon.xcassets" ]] && xcrun --find actool >/dev/null 2>&1; then
+  xcrun actool "$ROOT/Assets/AppIcon.xcassets" \
+    --compile "$APP/Contents/Resources" \
+    --platform macosx --minimum-deployment-target 14.0 \
+    --app-icon AppIcon --output-partial-info-plist "$TMPDIR/assetcatalog.plist" >/dev/null
+fi
+EXT="$APP/Contents/PlugIns/OtherformFinder.appex"
+swiftc -swift-version 5 -O -module-name OtherformFinder -module-cache-path "$ROOT/build/module-cache" -target arm64-apple-macosx14.0 \
+  "${ENGINE_SRCS[@]}" "$ROOT/Sources/FinderExtension.swift" \
+  -o "$EXT/Contents/MacOS/OtherformFinder"
+/usr/bin/codesign --force --sign - --entitlements "$ROOT/Finder.entitlements" "$EXT"
+/usr/bin/codesign --force --sign - "$APP"
+echo "Built $APP"

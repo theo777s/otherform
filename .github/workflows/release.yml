@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.0.0)"
+        required: true
+
+jobs:
+  release:
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install media tools
+        run: brew install ffmpeg webp
+
+      - name: Build app (with Xcode actool Assets.car)
+        run: ./build.sh
+
+      - name: Bundle media tools
+        run: python3 scripts/bundle_tools.py
+
+      - name: Re-sign bundle
+        run: |
+          codesign --force --sign - --entitlements Finder.entitlements dist/Otherform.app/Contents/PlugIns/OtherformFinder.appex
+          codesign --force --sign - dist/Otherform.app
+
+      - name: Run integration tests
+        run: ./test.sh
+
+      - name: Build DMG
+        run: |
+          DMG="Otherform-${{ steps.ver.outputs.version }}-arm64.dmg"
+          ./scripts/create_dmg.sh dist/Otherform.app "$DMG"
+          shasum -a 256 "$DMG" > "${DMG}.sha256"
+          cat "${DMG}.sha256"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          DMG="Otherform-${{ steps.ver.outputs.version }}-arm64.dmg"
+          gh release create "$TAG" "$DMG" "${DMG}.sha256" \
+            --title "Otherform $TAG" \
+            --generate-notes

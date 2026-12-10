@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install media tools
+        run: brew install ffmpeg webp
+
+      - name: Build app
+        run: ./build.sh
+
+      - name: Bundle media tools
+        run: python3 scripts/bundle_tools.py
+
+      - name: Run integration tests
+        run: ./test.sh

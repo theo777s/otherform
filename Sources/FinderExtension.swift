@@ -1,0 +1,81 @@
+import Cocoa
+import FinderSync
+
+@objc(OtherformFinder) final class OtherformFinder: FIFinderSync {
+    override init() {
+        super.init()
+        // Register root "/" so the right-click menu works everywhere without replacing individual volume icons (e.g. Time Machine) in Finder's sidebar.
+        FIFinderSyncController.default().directoryURLs = [URL(fileURLWithPath: "/")]
+    }
+
+    override func menu(for menuKind: FIMenuKind) -> NSMenu? {
+        guard menuKind == .contextualMenuForItems,
+              let urls = FIFinderSyncController.default().selectedItemURLs(),
+              !urls.isEmpty else { return nil }
+
+        let menu = NSMenu(title: "Otherform")
+        let parent = NSMenuItem(title: "Otherform", action: nil, keyEquivalent: "")
+        let submenu = NSMenu(title: "Otherform")
+        let choose = NSMenuItem(title: "Convert…", action: #selector(convert(_:)), keyEquivalent: "")
+        choose.target = self
+        choose.representedObject = ""
+        submenu.addItem(choose)
+
+        // Finder menu callbacks must be instant: use fast family-based filter without encoder probes.
+        let formats = Engine.formats.filter { format in
+            urls.allSatisfy { url in
+                switch Engine.family(url) {
+                case .image:
+                    return ["png", "jpg", "webp", "heic", "tiff", "bmp", "gif", "ico", "pdf", "txt"].contains(format.id)
+                case .video:
+                    return format.family == .video || format.family == .audio || ["gif", "png", "jpg"].contains(format.id)
+                case .audio:
+                    return format.family == .audio || ["mp4", "mov", "mkv", "webm", "png", "jpg", "pdf"].contains(format.id)
+                case .pdf:
+                    return ["png", "jpg", "webp", "tiff", "txt"].contains(format.id)
+                case .table:
+                    return ["csv", "tsv", "json", "yaml", "xml", "plist", "xlsx", "html"].contains(format.id)
+                case .subtitle:
+                    return format.family == .subtitle || format.id == "txt"
+                case .document:
+                    return Engine.documentInputs.contains(url.pathExtension.lowercased())
+                        && ["txt", "md", "rtf", "html", "docx", "odt", "pdf"].contains(format.id)
+                case .unknown:
+                    return false
+                }
+            }
+        }
+
+        if !formats.isEmpty { submenu.addItem(.separator()) }
+        for format in formats {
+            let item = NSMenuItem(title: "To " + format.name, action: #selector(convert(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = (Engine.formats.firstIndex(of: format) ?? 0) + 1
+            submenu.addItem(item)
+        }
+        parent.submenu = submenu
+        menu.addItem(parent)
+        return menu
+    }
+
+    @objc func convert(_ sender: NSMenuItem) {
+        guard let urls = FIFinderSyncController.default().selectedItemURLs() else { return }
+        var components = URLComponents()
+        components.scheme = "otherform"
+        components.host = "convert"
+        components.queryItems = urls.map { URLQueryItem(name: "file", value: $0.path) }
+        if sender.tag > 0, sender.tag <= Engine.formats.count {
+            components.queryItems?.append(URLQueryItem(name: "target", value: Engine.formats[sender.tag - 1].id))
+        }
+        if let url = components.url { NSWorkspace.shared.open(url) }
+    }
+}
+
+@_silgen_name("NSExtensionMain")
+func runExtension(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32
+
+@main enum FinderMain {
+    static func main() {
+        exit(runExtension(CommandLine.argc, CommandLine.unsafeArgv))
+    }
+}
