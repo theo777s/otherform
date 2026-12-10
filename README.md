@@ -21,7 +21,7 @@ No accounts, no cloud uploads, no telemetry, no subscriptions, and no file limit
 ### Homebrew
 
 ```sh
-brew install --cask --no-quarantine theo777s/tap/otherform
+brew install --cask theo777s/tap/otherform
 ```
 
 ### Direct Download
@@ -30,7 +30,7 @@ brew install --cask --no-quarantine theo777s/tap/otherform
 2. Drag **Otherform** down into **Applications**.
 3. Launch **Otherform** from Applications.
 
-> **Note:** This open-source release is ad-hoc signed rather than notarized with a paid Apple Developer ID. On first DMG launch, click **Done**, then open **System Settings → Privacy & Security → Open Anyway** (or install via Homebrew with `--no-quarantine`).
+> **Note:** This open-source release is ad-hoc signed rather than notarized with a paid Apple Developer ID. On first DMG launch, click **Done**, then open **System Settings → Privacy & Security → Open Anyway** (or run `xattr -cr /Applications/Otherform.app`). Homebrew installs handle this automatically.
 
 ## Supported Conversions
 
