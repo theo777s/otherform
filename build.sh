@@ -20,11 +20,12 @@ cp "$ROOT/Assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 if [[ -f "$ROOT/Assets/AppIcon-Dark.icns" ]]; then
   cp "$ROOT/Assets/AppIcon-Dark.icns" "$APP/Contents/Resources/AppIcon-Dark.icns"
 fi
-if [[ -d "$ROOT/Assets/AppIcon.xcassets" ]] && xcrun --find actool >/dev/null 2>&1; then
-  xcrun actool "$ROOT/Assets/AppIcon.xcassets" \
+if [[ -d "$ROOT/Assets/AppIcon.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
+  xcrun actool "$ROOT/Assets/AppIcon.icon" \
     --compile "$APP/Contents/Resources" \
     --platform macosx --minimum-deployment-target 14.0 \
-    --app-icon AppIcon --output-partial-info-plist "$TMPDIR/assetcatalog.plist" >/dev/null
+    --app-icon AppIcon --output-partial-info-plist "$TMPDIR/assetcatalog.plist"
+  ls -lh "$APP/Contents/Resources/Assets.car"
 fi
 EXT="$APP/Contents/PlugIns/OtherformFinder.appex"
 swiftc -swift-version 5 -O -module-name OtherformFinder -module-cache-path "$ROOT/build/module-cache" -target arm64-apple-macosx14.0 \
