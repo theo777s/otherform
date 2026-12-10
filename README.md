@@ -1,6 +1,18 @@
-# Otherform
+<p align="center">
+  <a href="https://getotherform.pages.dev">
+    <img src="Assets/Logo/otherform-word-box.svg" alt="otherform" width="240" />
+  </a>
+</p>
 
-A fast, lightweight, 100% local file converter for Apple Silicon Macs — built with native Swift, SwiftUI Liquid Glass, Apple VideoToolbox, ImageIO, Vision OCR, PDFKit, FFmpeg, and libwebp.
+<p align="center">
+  <strong>Turn any file to an otherform.</strong><br />
+  Fast, lightweight, 100% local file converter for Apple Silicon Macs.<br />
+  <a href="https://getotherform.pages.dev">getotherform.pages.dev</a> · <a href="https://github.com/theo777s/otherform/releases/latest">Download</a>
+</p>
+
+---
+
+Built with native Swift, SwiftUI Liquid Glass, Apple VideoToolbox, ImageIO, Vision OCR, PDFKit, FFmpeg, and libwebp.
 
 No accounts, no cloud uploads, no telemetry, no subscriptions, and no file limits.
 
