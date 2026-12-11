@@ -169,13 +169,14 @@ enum MediaEngine {
 
         let info = probe(input, workspace: workspace, cancellation: cancellation)
         let baseArgs = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-protocol_whitelist", "file,pipe", "-i", input.path]
+        let metaArgs = options.stripMetadata ? ["-map_metadata", "-1"] : []
 
         // Audio output (from Audio or Video)
         if targetFamily == .audio {
             if family == .video && info.audioCodec == nil && Engine.tool("ffprobe") != nil {
                 throw OtherformError("This video file does not contain an audio track.")
             }
-            var args = baseArgs + ["-map", "0:a:0", "-vn", "-sn"]
+            var args = baseArgs + ["-map", "0:a:0", "-vn", "-sn"] + metaArgs
             args += audioCodecArgs(for: target)
             args.append(out.path)
             try Engine.runFFmpeg(ffmpeg, args, duration: info.duration, workspace: workspace, cancellation: cancellation, progress: progress)
@@ -194,14 +195,14 @@ enum MediaEngine {
         if target == "gif" {
             let maxW = options.maxDimension > 0 ? min(1280, options.maxDimension) : 640
             let vf = "fps=15,scale='min(\(maxW),iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
-            let args = baseArgs + ["-an", "-vf", vf, out.path]
+            let args = baseArgs + metaArgs + ["-an", "-vf", vf, out.path]
             try Engine.runFFmpeg(ffmpeg, args, duration: info.duration, workspace: workspace, cancellation: cancellation, progress: progress)
             return [(out, "")]
         }
 
-        // Video -> Video: Smart Stream-Copy Remuxing when codecs already match and no resize/custom quality
+        // Video -> Video: Smart Stream-Copy Remuxing when codecs already match and no resize/custom quality/target cap
         if canStreamCopy(inputExt: input.pathExtension.lowercased(), target: target, info: info, options: options) {
-            var copyArgs = baseArgs + ["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-c", "copy"]
+            var copyArgs = baseArgs + ["-map", "0:v:0", "-map", "0:a:0?", "-sn"] + metaArgs + ["-c", "copy"]
             if ["mp4", "mov", "m4v", "hevc"].contains(target) { copyArgs += ["-movflags", "+faststart"] }
             copyArgs.append(out.path)
             if (try? Engine.runFFmpeg(ffmpeg, copyArgs, duration: info.duration, workspace: workspace, cancellation: cancellation, progress: progress)) != nil {
@@ -215,8 +216,10 @@ enum MediaEngine {
             ? "scale='min(\(options.maxDimension),iw)':'min(\(options.maxDimension),ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
             : "pad=ceil(iw/2)*2:ceil(ih/2)*2"
 
-        if let hwArgs = hardwareVideoArgs(for: target, quality: options.quality, vf: vf) {
-            var args = baseArgs + ["-map", "0:v:0", "-map", "0:a:0?", "-sn"] + hwArgs
+        let targetBitrate = targetVideoBitrateKbps(targetSizeMB: options.targetSizeMB, duration: info.duration)
+
+        if let hwArgs = hardwareVideoArgs(for: target, quality: options.quality, vf: vf, targetBitrate: targetBitrate) {
+            var args = baseArgs + ["-map", "0:v:0", "-map", "0:a:0?", "-sn"] + metaArgs + hwArgs
             if ["mp4", "mov", "m4v", "hevc", "prores"].contains(target) { args += ["-movflags", "+faststart"] }
             args.append(out.path)
             do {
@@ -229,7 +232,7 @@ enum MediaEngine {
             }
         }
 
-        var swArgs = baseArgs + ["-map", "0:v:0", "-map", "0:a:0?", "-sn"] + softwareVideoArgs(for: target, quality: options.quality, vf: vf)
+        var swArgs = baseArgs + ["-map", "0:v:0", "-map", "0:a:0?", "-sn"] + metaArgs + softwareVideoArgs(for: target, quality: options.quality, vf: vf, targetBitrate: targetBitrate)
         if ["mp4", "mov", "m4v", "hevc", "prores"].contains(target) { swArgs += ["-movflags", "+faststart"] }
         swArgs.append(out.path)
         try Engine.runFFmpeg(ffmpeg, swArgs, duration: info.duration, workspace: workspace, cancellation: cancellation, progress: progress)
@@ -238,8 +241,17 @@ enum MediaEngine {
 
     // MARK: - Codec & Remux Helpers
 
+    private static func targetVideoBitrateKbps(targetSizeMB: Int, duration: Double) -> (video: Int, audio: Int)? {
+        guard targetSizeMB > 0, duration > 0.2 else { return nil }
+        let totalBits = Double(targetSizeMB) * 8_000_000.0 * 0.92
+        let totalKbps = Int(totalBits / duration / 1000.0)
+        let audioKbps = totalKbps < 400 ? 64 : 128
+        let videoKbps = max(120, totalKbps - audioKbps)
+        return (videoKbps, audioKbps)
+    }
+
     private static func canStreamCopy(inputExt: String, target: String, info: MediaProbe, options: Options) -> Bool {
-        guard options.maxDimension == 0, options.quality == 85, inputExt != target else { return false }
+        guard options.maxDimension == 0, options.quality == 85, options.targetSizeMB == 0, inputExt != target else { return false }
         guard let v = info.videoCodec else { return false }
         let a = info.audioCodec
         switch target {
@@ -276,13 +288,18 @@ enum MediaEngine {
         }
     }
 
-    private static func hardwareVideoArgs(for target: String, quality: Int, vf: String) -> [String]? {
+    private static func hardwareVideoArgs(for target: String, quality: Int, vf: String, targetBitrate: (video: Int, audio: Int)?) -> [String]? {
         let vtQuality = String(max(25, min(90, Int(Double(quality) * 0.85))))
+        let rateArgs: [String] = targetBitrate.map {
+            ["-b:v", "\($0.video)k", "-maxrate", "\(Int(Double($0.video) * 1.25))k", "-bufsize", "\($0.video * 2)k"]
+        } ?? ["-q:v", vtQuality]
+        let audioRate = targetBitrate.map { "\($0.audio)k" } ?? "192k"
+
         switch target {
         case "mp4", "mov", "mkv", "m4v":
-            return ["-c:v", "h264_videotoolbox", "-q:v", vtQuality, "-pix_fmt", "yuv420p", "-vf", vf, "-c:a", "aac", "-b:a", "192k"]
+            return ["-c:v", "h264_videotoolbox"] + rateArgs + ["-pix_fmt", "yuv420p", "-vf", vf, "-c:a", "aac", "-b:a", audioRate]
         case "hevc":
-            return ["-c:v", "hevc_videotoolbox", "-q:v", vtQuality, "-tag:v", "hvc1", "-pix_fmt", "yuv420p", "-vf", vf, "-c:a", "aac", "-b:a", "192k"]
+            return ["-c:v", "hevc_videotoolbox"] + rateArgs + ["-tag:v", "hvc1", "-pix_fmt", "yuv420p", "-vf", vf, "-c:a", "aac", "-b:a", audioRate]
         case "prores":
             return ["-c:v", "prores_videotoolbox", "-profile:v", "2", "-vf", vf, "-c:a", "pcm_s16le"]
         default:
@@ -290,21 +307,26 @@ enum MediaEngine {
         }
     }
 
-    private static func softwareVideoArgs(for target: String, quality: Int, vf: String) -> [String] {
+    private static func softwareVideoArgs(for target: String, quality: Int, vf: String, targetBitrate: (video: Int, audio: Int)?) -> [String] {
+        let audioRate = targetBitrate.map { "\($0.audio)k" } ?? "192k"
         switch target {
         case "webm":
             let crf = String(max(18, 63 - quality / 2))
-            return ["-c:v", "libvpx-vp9", "-crf", crf, "-b:v", "0", "-row-mt", "1", "-deadline", "good", "-cpu-used", "2", "-pix_fmt", "yuv420p", "-vf", vf, "-c:a", "libopus", "-b:a", "160k"]
+            let rate = targetBitrate.map { ["-b:v", "\($0.video)k", "-maxrate", "\(Int(Double($0.video) * 1.25))k"] } ?? ["-crf", crf, "-b:v", "0"]
+            return ["-c:v", "libvpx-vp9"] + rate + ["-row-mt", "1", "-deadline", "good", "-cpu-used", "2", "-pix_fmt", "yuv420p", "-vf", vf, "-c:a", "libopus", "-b:a", targetBitrate.map { "\($0.audio)k" } ?? "160k"]
         case "avi":
-            return ["-c:v", "mpeg4", "-q:v", "3", "-pix_fmt", "yuv420p", "-vf", vf, "-c:a", "libmp3lame", "-q:a", "2"]
+            let rate = targetBitrate.map { ["-b:v", "\($0.video)k"] } ?? ["-q:v", "3"]
+            return ["-c:v", "mpeg4"] + rate + ["-pix_fmt", "yuv420p", "-vf", vf, "-c:a", "libmp3lame", "-q:a", "2"]
         case "hevc":
             let crf = String(max(18, 42 - quality / 4))
-            return ["-c:v", "libx265", "-preset", "fast", "-crf", crf, "-tag:v", "hvc1", "-pix_fmt", "yuv420p", "-vf", vf, "-c:a", "aac", "-b:a", "192k"]
+            let rate = targetBitrate.map { ["-b:v", "\($0.video)k", "-maxrate", "\(Int(Double($0.video) * 1.25))k", "-bufsize", "\($0.video * 2)k"] } ?? ["-crf", crf]
+            return ["-c:v", "libx265", "-preset", "fast"] + rate + ["-tag:v", "hvc1", "-pix_fmt", "yuv420p", "-vf", vf, "-c:a", "aac", "-b:a", audioRate]
         case "prores":
             return ["-c:v", "prores_ks", "-profile:v", "2", "-vf", vf, "-c:a", "pcm_s16le"]
         default:
             let crf = String(max(15, 40 - quality / 4))
-            return ["-c:v", "libx264", "-preset", "medium", "-crf", crf, "-pix_fmt", "yuv420p", "-vf", vf, "-c:a", "aac", "-b:a", "192k"]
+            let rate = targetBitrate.map { ["-b:v", "\($0.video)k", "-maxrate", "\(Int(Double($0.video) * 1.25))k", "-bufsize", "\($0.video * 2)k"] } ?? ["-crf", crf]
+            return ["-c:v", "libx264", "-preset", "medium"] + rate + ["-pix_fmt", "yuv420p", "-vf", vf, "-c:a", "aac", "-b:a", audioRate]
         }
     }
 

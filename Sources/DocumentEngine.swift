@@ -168,7 +168,14 @@ enum DocumentEngine {
         } else if ["jpg", "bmp", "jp2"].contains(target), hasAlpha(image) {
             final = try flattenWhiteIfNeeded(image, forceOpaque: true)
         }
-        CGImageDestinationAddImage(dest, final, [kCGImageDestinationLossyCompressionQuality: Double(options.quality) / 100.0] as CFDictionary)
+        var props: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: Double(options.quality) / 100.0
+        ]
+        if options.stripMetadata {
+            props[kCGImageMetadataShouldExcludeGPS] = true
+            props[kCGImageMetadataShouldExcludeXMP] = true
+        }
+        CGImageDestinationAddImage(dest, final, props as CFDictionary)
         if !CGImageDestinationFinalize(dest) {
             throw OtherformError("The image encoder could not finish writing the output.")
         }
@@ -197,6 +204,87 @@ enum DocumentEngine {
             return
         }
         try saveImage(decoded, to: output, target: target, options: options, workspace: workspace, cancellation: cancellation)
+
+        // Target file size cap ("Fit under N MB") for lossy image formats
+        let lossyTargets = ["jpg", "webp", "heic", "avif"]
+        if options.targetSizeMB > 0, lossyTargets.contains(target) {
+            let maxBytes = options.targetSizeMB * 1_000_000
+            let currentSize = (try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if currentSize > maxBytes {
+                let qualitySteps = [72, 56, 40, 26, 16].filter { $0 < options.quality }
+                for q in qualitySteps {
+                    try cancellation.check()
+                    var attempt = options
+                    attempt.quality = q
+                    try? FileManager.default.removeItem(at: output)
+                    try saveImage(decoded, to: output, target: target, options: attempt, workspace: workspace, cancellation: cancellation)
+                    let size = (try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    if size <= maxBytes { return }
+                }
+                // If still over cap, gently scale dimensions down
+                let baseMax = max(decoded.width, decoded.height)
+                for scale in [0.75, 0.55, 0.4] {
+                    try cancellation.check()
+                    var attempt = options
+                    attempt.quality = 32
+                    attempt.maxDimension = max(320, Int(Double(baseMax) * scale))
+                    let smaller = try decodeImage(input, options: attempt, workspace: workspace, cancellation: cancellation)
+                    try? FileManager.default.removeItem(at: output)
+                    try saveImage(smaller, to: output, target: target, options: attempt, workspace: workspace, cancellation: cancellation)
+                    let size = (try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    if size <= maxBytes { return }
+                }
+            }
+        }
+    }
+
+    static func mergeToPDF(
+        _ inputs: [URL],
+        options: Options,
+        workspace: URL,
+        cancellation: Cancellation,
+        output: URL,
+        progress: @escaping (Double) -> Void
+    ) throws {
+        var defaultBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let consumer = CGDataConsumer(url: output as CFURL),
+              let context = CGContext(consumer: consumer, mediaBox: &defaultBox, nil) else {
+            throw OtherformError("Cannot create merged PDF.")
+        }
+        let total = max(1, inputs.count)
+        for (index, url) in inputs.enumerated() {
+            try cancellation.check()
+            let fam = Engine.family(url)
+            if fam == .pdf {
+                guard let cgDoc = CGPDFDocument(url as CFURL), cgDoc.isUnlocked, cgDoc.numberOfPages > 0 else {
+                    throw OtherformError("Cannot open PDF \(url.lastPathComponent).")
+                }
+                for p in 1...cgDoc.numberOfPages {
+                    try cancellation.check()
+                    autoreleasepool {
+                        guard let page = cgDoc.page(at: p) else { return }
+                        var box = page.getBoxRect(.mediaBox)
+                        let info = [kCGPDFContextMediaBox as String: Data(bytes: &box, count: MemoryLayout<CGRect>.size)] as CFDictionary
+                        context.beginPDFPage(info)
+                        context.drawPDFPage(page)
+                        context.endPDFPage()
+                    }
+                }
+            } else if fam == .image {
+                try autoreleasepool {
+                    let img = try decodeImage(url, options: options, workspace: workspace, cancellation: cancellation)
+                    var box = CGRect(x: 0, y: 0, width: img.width, height: img.height)
+                    let info = [kCGPDFContextMediaBox as String: Data(bytes: &box, count: MemoryLayout<CGRect>.size)] as CFDictionary
+                    context.beginPDFPage(info)
+                    context.draw(img, in: box)
+                    context.endPDFPage()
+                }
+            } else {
+                throw OtherformError("Only images and PDFs can be merged into a single PDF.")
+            }
+            progress(Double(index + 1) / Double(total) * 0.95)
+        }
+        context.closePDF()
     }
 
     // MARK: - Vision Neural Engine OCR (100% Local, Normalized sRGB, Crash-Proof)

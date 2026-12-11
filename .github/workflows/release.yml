@@ -56,6 +56,12 @@ jobs:
         run: |
           TAG="${{ steps.ver.outputs.tag }}"
           DMG="Otherform-${{ steps.ver.outputs.version }}-arm64.dmg"
-          gh release create "$TAG" "$DMG" "${DMG}.sha256" \
-            --title "Otherform $TAG" \
-            --generate-notes
+          if [[ -f RELEASE_NOTES.md ]]; then
+            gh release create "$TAG" "$DMG" "${DMG}.sha256" \
+              --title "Otherform $TAG" \
+              --notes-file RELEASE_NOTES.md
+          else
+            gh release create "$TAG" "$DMG" "${DMG}.sha256" \
+              --title "Otherform $TAG" \
+              --generate-notes
+          fi

@@ -18,13 +18,15 @@ struct Options {
     var lastPage = 0
     var firstFrame = false
     var spectrogram = false
+    var stripMetadata = false
+    var targetSizeMB = 0
     var outputDirectory: URL? = nil
 }
 
 final class Cancellation {
     private let lock = NSLock()
     private var cancelled = false
-    private var process: Process?
+    private var processes: [Process] = []
 
     var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
 
@@ -35,19 +37,25 @@ final class Cancellation {
     func attach(_ p: Process) throws {
         lock.lock(); defer { lock.unlock() }
         if cancelled { throw OtherformError("Cancelled") }
-        process = p
+        processes.append(p)
     }
 
-    func detach() {
-        lock.lock(); process = nil; lock.unlock()
+    func detach(_ p: Process? = nil) {
+        lock.lock()
+        if let p {
+            processes.removeAll { $0 === p }
+        } else {
+            processes.removeAll()
+        }
+        lock.unlock()
     }
 
     func cancel() {
         lock.lock()
         cancelled = true
-        let p = process
+        let active = processes
         lock.unlock()
-        if let p, p.isRunning {
+        for p in active where p.isRunning {
             p.terminate()
             let pid = p.processIdentifier
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
@@ -175,6 +183,12 @@ enum Engine {
         toolLock.lock(); toolCache.removeAll(); toolLock.unlock()
     }
 
+    static var appSupportToolsDir: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base.appendingPathComponent("Otherform/tools", isDirectory: true)
+    }
+
     static func tool(_ name: String) -> URL? {
         toolLock.lock()
         if let cached = toolCache[name] {
@@ -194,6 +208,7 @@ enum Engine {
         if let p = Bundle.main.resourceURL {
             paths.append(p.appendingPathComponent("tools/" + name).path)
         }
+        paths.append(appSupportToolsDir.appendingPathComponent(name).path)
         if name == "soffice" {
             let bundleParent = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
             paths += [
@@ -322,7 +337,7 @@ enum Engine {
         p.terminationHandler = { _ in done.signal() }
 
         try cancellation.attach(p)
-        defer { cancellation.detach() }
+        defer { cancellation.detach(p) }
         try p.run()
         if cancellation.isCancelled, p.isRunning { p.terminate() }
 
@@ -397,7 +412,7 @@ enum Engine {
         try cancellation.attach(p)
         defer {
             pipe.fileHandleForReading.readabilityHandler = nil
-            cancellation.detach()
+            cancellation.detach(p)
         }
         try p.run()
         if cancellation.isCancelled, p.isRunning { p.terminate() }
@@ -516,5 +531,41 @@ enum Engine {
 
         progress(1.0)
         return outputs
+    }
+
+    // MARK: - Multi-File Merge to Single PDF
+
+    static func mergeToPDF(
+        _ inputs: [URL],
+        options: Options = Options(),
+        cancellation: Cancellation = Cancellation(),
+        progress: @escaping (Double) -> Void = { _ in }
+    ) throws -> URL {
+        try cancellation.check()
+        guard inputs.count >= 2 else {
+            throw OtherformError("Select at least two images or PDFs to merge.")
+        }
+        let fm = FileManager.default
+        let directory = options.outputDirectory ?? inputs[0].deletingLastPathComponent()
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        let workspace = directory.appendingPathComponent(".otherform-merge-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: workspace, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: workspace) }
+
+        let staged = workspace.appendingPathComponent("merged.pdf")
+        try DocumentEngine.mergeToPDF(inputs, options: options, workspace: workspace, cancellation: cancellation, output: staged, progress: progress)
+        try cancellation.check()
+
+        for _ in 0..<100 {
+            let dest = uniqueDestination(inputs[0], ext: "pdf", dir: directory, suffix: "-merged")
+            if renamex_np(staged.path, dest.path, UInt32(RENAME_EXCL)) == 0 {
+                progress(1.0)
+                return dest
+            }
+            let code = errno
+            if code != EEXIST { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
+        }
+        throw OtherformError("Could not reserve an output filename.")
     }
 }

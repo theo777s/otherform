@@ -13,10 +13,24 @@ ENGINE_SRCS=(
   "$ROOT/Sources/DocumentEngine.swift"
   "$ROOT/Sources/MediaEngine.swift"
 )
+APP_SRCS=(
+  "$ROOT/Sources/Updater.swift"
+  "$ROOT/Sources/DependencyManager.swift"
+  "$ROOT/Sources/ShortcutsIntents.swift"
+  "$ROOT/Sources/TablerIcon.swift"
+  "$ROOT/Sources/AppState.swift"
+  "$ROOT/Sources/FileTileView.swift"
+  "$ROOT/Sources/MainView.swift"
+  "$ROOT/Sources/WindowController.swift"
+  "$ROOT/Sources/App.swift"
+)
 swiftc -swift-version 5 -O -module-cache-path "$ROOT/build/module-cache" -target arm64-apple-macosx14.0 \
-  "${ENGINE_SRCS[@]}" "$ROOT/Sources/Updater.swift" "$ROOT/Sources/App.swift" \
+  "${ENGINE_SRCS[@]}" "${APP_SRCS[@]}" \
   -o "$APP/Contents/MacOS/Otherform"
 cp "$ROOT/Assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+if [[ -f "$ROOT/Assets/Logo/otherform-word-box.svg" ]]; then
+  cp "$ROOT/Assets/Logo/otherform-word-box.svg" "$APP/Contents/Resources/otherform-word-box.svg"
+fi
 if [[ -f "$ROOT/Assets/AppIcon-Dark.icns" ]]; then
   cp "$ROOT/Assets/AppIcon-Dark.icns" "$APP/Contents/Resources/AppIcon-Dark.icns"
 fi
