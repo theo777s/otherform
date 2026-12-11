@@ -92,6 +92,7 @@ final class Model: ObservableObject {
     @Published var toolStatus: ToolStatus? = nil
     @Published var toolInstallStatus: String? = nil
     @Published var toolBannerDismissed = false
+    @Published var finderExtensionEnabled = false
 
     var cancellation: Cancellation?
     weak var window: NSWindow?
@@ -119,9 +120,50 @@ final class Model: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             _ = Engine.writableImages
             let status = DependencyManager.inspect()
+            let finderOn = Self.checkFinderExtensionEnabled()
             DispatchQueue.main.async {
                 self.toolStatus = status
+                self.finderExtensionEnabled = finderOn
                 self.refreshChoices()
+            }
+        }
+    }
+
+    private static func checkFinderExtensionEnabled() -> Bool {
+        let p = Process()
+        let pipe = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
+        p.arguments = ["-m", "-i", "dev.otherform.app.finder"]
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return false }
+        p.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let out = String(data: data, encoding: .utf8) ?? ""
+        return out.split(whereSeparator: \.isNewline).contains { line in
+            line.trimmingCharacters(in: .whitespaces).hasPrefix("+")
+        }
+    }
+
+    func toggleFinderExtension() {
+        let enable = !finderExtensionEnabled
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
+            p.arguments = ["-e", enable ? "use" : "ignore", "-i", "dev.otherform.app.finder"]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            p.waitUntilExit()
+            let nowEnabled = Self.checkFinderExtensionEnabled()
+            DispatchQueue.main.async {
+                self.finderExtensionEnabled = nowEnabled
+                if enable && !nowEnabled {
+                    self.message = "Move Otherform to Applications, then enable Otherform Finder in System Settings."
+                } else {
+                    self.message = nowEnabled ? "Finder right-click menu enabled." : "Finder right-click menu disabled."
+                }
+                self.updateWindowSize(animated: true)
             }
         }
     }

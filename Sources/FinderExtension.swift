@@ -47,6 +47,12 @@ import FinderSync
         }
 
         if !formats.isEmpty { submenu.addItem(.separator()) }
+        if urls.count >= 2 && urls.allSatisfy({ let f = Engine.family($0); return f == .image || f == .pdf }) {
+            let mergeItem = NSMenuItem(title: "Merge into PDF", action: #selector(convert(_:)), keyEquivalent: "")
+            mergeItem.target = self
+            mergeItem.tag = -1
+            submenu.addItem(mergeItem)
+        }
         for format in formats {
             let item = NSMenuItem(title: "To " + format.name, action: #selector(convert(_:)), keyEquivalent: "")
             item.target = self
@@ -64,10 +70,27 @@ import FinderSync
         components.scheme = "otherform"
         components.host = "convert"
         components.queryItems = urls.map { URLQueryItem(name: "file", value: $0.path) }
-        if sender.tag > 0, sender.tag <= Engine.formats.count {
+
+        var isHeadless = false
+        if sender.tag == -1 {
+            components.queryItems?.append(URLQueryItem(name: "target", value: "merge-pdf"))
+            components.queryItems?.append(URLQueryItem(name: "headless", value: "1"))
+            isHeadless = true
+        } else if sender.tag > 0, sender.tag <= Engine.formats.count {
             components.queryItems?.append(URLQueryItem(name: "target", value: Engine.formats[sender.tag - 1].id))
+            components.queryItems?.append(URLQueryItem(name: "headless", value: "1"))
+            isHeadless = true
         }
-        if let url = components.url { NSWorkspace.shared.open(url) }
+
+        guard let url = components.url else { return }
+        if isHeadless {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = false
+            config.hides = true
+            NSWorkspace.shared.open(url, configuration: config, completionHandler: nil)
+        } else {
+            NSWorkspace.shared.open(url)
+        }
     }
 }
 

@@ -44,8 +44,11 @@ final class OtherformWindow: NSWindow, QLPreviewPanelDataSource, QLPreviewPanelD
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = Model()
-    var window: OtherformWindow!
+    var window: OtherformWindow?
     private var appearanceObservation: NSKeyValueObservation?
+    private var launchedHeadless = false
+    private var didShowWindow = false
+    private var activeHeadlessJobs = 0
 
     private func syncDockIcon() {
         let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -56,12 +59,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Start silent so headless Finder right-click conversions never flash a Dock icon or window.
+        NSApp.setActivationPolicy(.prohibited)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.servicesProvider = self
+        NSUpdateDynamicServices()
+
+        let args = Array(CommandLine.arguments.dropFirst()).filter { !$0.hasPrefix("-") }
+        if !args.isEmpty {
+            ensureWindowVisible()
+            model.add(args.map { URL(fileURLWithPath: $0) })
+            return
+        }
+
+        // Give LaunchServices one runloop tick to deliver a headless `otherform://` URL before showing the window.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self, !self.launchedHeadless, !self.didShowWindow else { return }
+            self.ensureWindowVisible()
+        }
+    }
+
+    private func ensureWindowVisible() {
+        if let window {
+            NSApp.setActivationPolicy(.regular)
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            didShowWindow = true
+            return
+        }
+
         NSApp.setActivationPolicy(.regular)
         syncDockIcon()
         appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async { self?.syncDockIcon() }
         }
+        setupMainMenu()
+
+        let win = OtherformWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 360),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.model = model
+        win.title = "Otherform"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.isMovableByWindowBackground = true
+        win.standardWindowButton(.zoomButton)?.isEnabled = false
+        win.contentView = NSHostingView(rootView: OtherformView(model: model))
+
+        window = win
+        model.window = win
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: win,
+            queue: .main
+        ) { [weak self] _ in
+            self?.model.verifyOutputExistence()
+        }
+        win.center()
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        didShowWindow = true
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.model.checkForUpdates(interactive: false)
+        }
+    }
+
+    private func setupMainMenu() {
         let menu = NSMenu()
 
         let appItem = NSMenuItem(); menu.addItem(appItem)
@@ -109,43 +181,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.windowsMenu = windowMenu
 
         NSApp.mainMenu = menu
+    }
 
-        window = OtherformWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 360),
-            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        window.model = model
-        window.title = "Otherform"
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.isMovableByWindowBackground = true
-        window.standardWindowButton(.zoomButton)?.isEnabled = false
-        window.contentView = NSHostingView(rootView: OtherformView(model: model))
+    // MARK: - Headless Finder Conversion (Windowless + Auto-Quit)
 
-        model.window = window
-        NotificationCenter.default.addObserver(
-            forName: NSWindow.didBecomeKeyNotification,
-            object: window,
-            queue: .main
-        ) { [weak self] _ in
-            self?.model.verifyOutputExistence()
-        }
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.servicesProvider = self
-        NSUpdateDynamicServices()
-        NSApp.activate(ignoringOtherApps: true)
+    private func runHeadlessConversion(urls: [URL], target: String) {
+        guard !urls.isEmpty, !target.isEmpty else { return }
+        activeHeadlessJobs += 1
+        let options = Options()
 
-        let args = Array(CommandLine.arguments.dropFirst())
-        if !args.isEmpty {
-            model.add(args.filter { !$0.hasPrefix("-") }.map { URL(fileURLWithPath: $0) })
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            self?.model.checkForUpdates(interactive: false)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if target == Model.mergePDFTargetID {
+                _ = try? Engine.mergeToPDF(urls, options: options)
+            } else {
+                let queue = OperationQueue()
+                queue.qualityOfService = .userInitiated
+                queue.maxConcurrentOperationCount = urls.count > 1 ? min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2)) : 1
+                let group = DispatchGroup()
+                for url in urls {
+                    group.enter()
+                    queue.addOperation {
+                        defer { group.leave() }
+                        _ = try? Engine.convert(url, to: target, options: options)
+                    }
+                }
+                group.wait()
+            }
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.activeHeadlessJobs = max(0, self.activeHeadlessJobs - 1)
+                if self.activeHeadlessJobs == 0 && !self.didShowWindow {
+                    NSApp.terminate(nil)
+                }
+            }
         }
     }
 
@@ -162,32 +231,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return activeHeadlessJobs == 0
+    }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        window.makeKeyAndOrderFront(nil)
+        ensureWindowVisible()
         return true
     }
 
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
+        ensureWindowVisible()
         model.add(filenames.map { URL(fileURLWithPath: $0) })
-        window?.makeKeyAndOrderFront(nil)
         sender.reply(toOpenOrPrint: .success)
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
+        var shouldOpenWindow = false
         for url in urls {
-            if url.isFileURL { model.add([url]); continue }
+            if url.isFileURL {
+                shouldOpenWindow = true
+                ensureWindowVisible()
+                model.add([url])
+                continue
+            }
             if url.scheme == "otherform", let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
                 let paths = components.queryItems?.filter { $0.name == "file" }.compactMap(\.value) ?? []
-                model.add(paths.map { URL(fileURLWithPath: $0) })
-                if let target = components.queryItems?.first(where: { $0.name == "target" })?.value,
-                   model.choices.contains(where: { $0.id == target }) {
+                let fileURLs = paths.map { URL(fileURLWithPath: $0) }
+                let target = components.queryItems?.first(where: { $0.name == "target" })?.value ?? ""
+                let headless = components.queryItems?.first(where: { $0.name == "headless" })?.value == "1"
+
+                if headless && !target.isEmpty && !fileURLs.isEmpty {
+                    if !didShowWindow { launchedHeadless = true }
+                    runHeadlessConversion(urls: fileURLs, target: target)
+                    continue
+                }
+
+                shouldOpenWindow = true
+                ensureWindowVisible()
+                model.add(fileURLs)
+                if !target.isEmpty, model.choices.contains(where: { $0.id == target }) {
                     model.target = target
                 }
             }
         }
-        window?.makeKeyAndOrderFront(nil)
+        if shouldOpenWindow { ensureWindowVisible() }
     }
 
     @objc func convertService(_ pasteboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
@@ -196,11 +284,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             error.pointee = "No files selected."
             return
         }
-        model.add(urls)
-        if let target = userData, model.choices.contains(where: { $0.id == target }) {
-            model.target = target
+        if let target = userData, !target.isEmpty {
+            if !didShowWindow { launchedHeadless = true }
+            runHeadlessConversion(urls: urls, target: target)
+            return
         }
-        window.makeKeyAndOrderFront(nil)
+        ensureWindowVisible()
+        model.add(urls)
     }
 
     @objc func addFiles() { model.chooseFiles() }

@@ -234,6 +234,9 @@ struct OtherformView: View {
             }
             .disabled(model.items.isEmpty || model.busy)
             Divider()
+            Button(model.finderExtensionEnabled ? "Disable Finder Right-Click" : "Enable Finder Right-Click") {
+                model.toggleFinderExtension()
+            }
             if let status = model.toolStatus {
                 Button(status.allReady ? "Update Media Tools (FFmpeg & WebP)…" : "Install Media Tools (FFmpeg & WebP)…") {
                     model.installOrUpdateTools(updateExisting: status.allReady)
