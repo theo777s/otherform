@@ -1,92 +1,115 @@
 <p align="center">
-  <a href="https://getotherform.pages.dev">
-    <img src="Assets/Logo/otherform-word-box.svg" alt="otherform" width="240" />
-  </a>
+  <a href="https://getotherform.pages.dev/"><img src="Assets/Logo/otherform-word-box.svg" alt="Otherform" width="240"></a>
+</p>
+<p align="center">
+  <strong>Convert files locally on your Mac.</strong><br>
+  Apple Silicon · macOS 14 Sonoma or later
+</p>
+<p align="center">
+  <a href="https://github.com/theo777s/otherform/releases/latest"><strong>Download</strong></a> ·
+  <a href="#install">Homebrew</a> ·
+  <a href="#command-line">CLI</a> ·
+  <a href="https://getotherform.pages.dev/">Website</a>
 </p>
 
 <p align="center">
-  <strong>Turn any file to an otherform.</strong><br />
-  Fast, lightweight, 100% local file converter for Apple Silicon Macs.<br />
-  <a href="https://getotherform.pages.dev">getotherform.pages.dev</a> · <a href="https://github.com/theo777s/otherform/releases/latest">Download</a>
+  <img src="Assets/convert.png" alt="Otherform with two JPEGs and a PNG ready to convert to WebP in the same folder" width="480">
 </p>
 
----
+## Features
 
-Built with native Swift, SwiftUI Liquid Glass, Apple VideoToolbox, ImageIO, Vision OCR, PDFKit, FFmpeg, and libwebp.
-
-No accounts, no cloud uploads, no telemetry, no subscriptions, and no file limits.
+- **Private by design.** Convert files offline on your Mac. No uploads, accounts or subscriptions.
+- **One app for everyday formats.** Convert photos and video, extract audio, merge PDFs, read scanned text with OCR or split Excel sheets into separate tables.
+- **Fit a file under a size limit.** Set a KB or MB target for supported images and videos. Otherform checks the final size before saving.
+- **Keep the tracks you need.** Video exports carry over compatible audio and subtitles and flag anything that can't transfer.
+- **Work in batches.** Drop files onto the Dock icon, reorder them and choose where to save. Use **Convert Again** to try another format without overwriting earlier exports.
+- **Automate repeat jobs.** Use the command line to convert files, inspect media and get JSON results for scripts.
 
 ## Install
 
-### Homebrew
+**Homebrew** installs the Mac app and the `otherform` command together.
 
 ```sh
 brew install --cask theo777s/tap/otherform
 ```
 
-### Direct Download
+**Prefer a disk image?** Open the [latest release](https://github.com/theo777s/otherform/releases/latest), download the file ending in `-arm64.dmg`, then open it and drag **Otherform** into **Applications**. Launch the app from there.
 
-1. Download the `.dmg` from the [latest GitHub release](https://github.com/theo777s/otherform/releases/latest).
-2. Drag **Otherform** down into **Applications**.
-3. Launch **Otherform** from Applications.
+<details>
+<summary>First launch and updates</summary>
 
-The app is ad-hoc signed. macOS may require approval in **System Settings → Privacy & Security** on first launch. Starting with 2.2.0, official builds verify an Ed25519 signature on downloaded in-app updates before opening the DMG.
+The app is ad-hoc signed and hasn't been notarised by Apple. If macOS blocks the first launch, check that you downloaded the official release before choosing **System Settings → Privacy & Security → Open Anyway**.
 
-## Supported Conversions
+To update a Homebrew install, run `brew upgrade --cask otherform`. From 2.2.0 onward, Otherform verifies the Ed25519 signature of in-app updates before opening the disk image.
 
-| Category | Inputs | Outputs |
-|---|---|---|
-| **Images & Vectors** | JPEG, PNG, HEIC/HEIF, AVIF, WebP, GIF, TIFF, BMP, ICO, ICNS, JPEG 2000, SVG, PSD, camera RAW (DNG, CR2, NEF, ARW, ORF, RW2, RAF) | PNG, JPEG, WebP, AVIF, HEIC, TIFF, BMP, GIF, JPEG 2000, ICO, PDF, **TXT (Apple Vision OCR)** |
-| **Video** | MP4, MOV, MKV, WebM, AVI, M4V, MPEG, TS/MTS/M2TS, VOB, OGV, WMV, FLV, 3GP, MXF | MP4 (H.264 / HEVC hardware-accelerated), MOV (H.264 / ProRes 422), MKV, WebM (VP9), AVI, M4V, animated GIF, audio extraction, poster frame images (PNG, JPEG, WebP) |
-| **Audio** | MP3, WAV, FLAC, AAC, M4A, OGG, Opus, AIFF, CAF, WMA, AC3, AMR, APE, ALAC | MP3, WAV, FLAC, M4A, AAC, Opus, OGG, AIFF, CAF, **Waveform / Spectrogram images (PNG, JPEG, WebP, PDF)**, **Black-square Video (MP4, MOV, MKV, WebM)** |
-| **PDF** | Unlocked PDFs | PNG, JPEG, WebP, TIFF, HEIC per page (selectable range & DPI), **TXT (embedded text + automatic Vision OCR for scanned PDFs)** |
-| **Documents** | TXT, Markdown (`.md`), RTF, HTML, DOC, DOCX, ODT, WordML, WebArchive | TXT, Markdown, RTF, HTML, DOCX, ODT, PDF |
-| **Data & Spreadsheets** | CSV, TSV, JSON, YAML, XML, Plist, **Excel (`.xlsx`)** | CSV, TSV, JSON, YAML, XML, Plist, **Excel (`.xlsx`, native — no LibreOffice required)**, HTML tables |
-| **Subtitles** | SRT, WebVTT, ASS/SSA | SRT, WebVTT, TXT (plain transcript) |
-| **Optional Office** | XLS, ODS, PPT, PPTX, ODP *(when LibreOffice is installed)* | PDF, XLSX, ODS, CSV, PPTX, ODP |
+</details>
 
-## Highlights
+## Convert a file
 
-- **Local conversions** run offline with bundled FFmpeg and WebP. The app contacts GitHub for update checks.
-- **Compression** supports custom KB and MB limits for selected images and videos. Every limited export is checked before saving. PNG can shrink by reducing dimensions with permission.
-- **File queue** supports reordering, retry, Convert Again and selectable output folders. Interrupted queues temporarily store unfinished source paths on this Mac.
-- **Track and worksheet selection** keeps compatible audio and subtitle tracks in videos and exports individual or multiple Excel worksheets as data tables.
-- **Hardware-accelerated:** Uses Apple Silicon `VideoToolbox` (`h264_videotoolbox`, `hevc_videotoolbox`, `prores_videotoolbox`) and smart stream-copy remuxing (`-c copy`) whenever codecs already match.
-- **Safe atomic writes:** Conversions stage in a temporary folder on the destination volume and move into place atomically with `RENAME_EXCL` — originals are never overwritten.
-- **Finder & CLI included:** Right-click any file in Finder (*Otherform* submenu or *Services*) or convert from Terminal:
+1. Drop files onto the window or Dock icon. You can also paste an image with **⌘V**.
+2. Choose an output format and destination. Open the sliders to adjust settings for that format.
+3. Click **Convert**. Use **Convert Again** to try another format with the same originals. Earlier exports stay in place.
+
+## Formats
+
+| Start with | Try |
+| --- | --- |
+| Images and vectors | Convert HEIC to JPEG, SVG to PNG or photos to lossless WebP. Extract text with Vision OCR. |
+| Video and audio | Convert MOV to MP4, make a GIF, extract audio or render a waveform. |
+| PDFs and documents | Merge PDFs, export a page range as images, read scanned text or save DOCX as PDF. |
+| Tables and data | Convert XLSX, CSV, TSV, JSON, YAML, XML and property lists. Export one or all XLSX sheets without LibreOffice. Table exports keep values only and omit formulas and styling. |
+| Subtitles | Convert SRT to WebVTT or save a plain text transcript. |
+
+<details>
+<summary>More formats and requirements</summary>
+
+Available outputs depend on the source, macOS encoders and installed tools. For a batch, the app shows formats shared by the selected files.
+
+- **Images** include JPEG, PNG, HEIC, AVIF, WebP, GIF, TIFF, BMP, ICO, JPEG 2000 and supported camera RAW inputs.
+- **Video** includes MP4, MOV, MKV, WebM, AVI and M4V. Export a still as PNG, JPEG or WebP.
+- **Audio** includes MP3, WAV, FLAC, AAC, M4A, Opus and AIFF. Export a waveform or spectrogram as PNG, JPEG, WebP or PDF.
+- **Documents** include Markdown, TXT, RTF, HTML, DOCX and ODT. Complex layouts can change during conversion.
+- **Office** conversions from XLS, ODS, PPT, PPTX and ODP require a separate LibreOffice installation.
+
+</details>
+
+## Command line
+
+After installing with Homebrew, run these examples from a folder containing your files. Replace the sample names with your own. For Excel exports from another folder, use an absolute input path.
 
 ```sh
-./otherform photo.heic --to webp
-./otherform clip.mov --to hevc --quality 85 --max-size 1920
-./otherform song.flac --to png               # 1920x640 waveform
-./otherform song.flac --to jpg --spectrogram # frequency spectrogram
-./otherform song.flac --to mp4               # 1080x1080 black-square video
-./otherform report.pdf --to png --pages 1-3 --dpi 144
-./otherform table.csv --to xlsx
+# See what a file can become
+otherform targets photo.heic
+
+# Convert a photo and strip metadata
+otherform photo.heic --to webp --strip-metadata --target-mb 1
+
+# Inspect a video for a script
+otherform probe clip.mov --json
+
+# Export the first three PDF pages
+otherform report.pdf --to png --pages 1-3 --dpi 144
+
+# Turn a CSV into an Excel workbook
+otherform table.csv --to xlsx
 ```
 
-## Build from Source
+Use `--out-dir` to choose a destination. By default, files are saved beside the originals. Run `otherform --help` for options or `otherform formats --json` for a machine-readable list.
 
-Requires macOS 14+ (macOS 26+ for native Liquid Glass) on Apple Silicon with Apple's Swift command-line tools.
+## Privacy
+
+Otherform is free and open source. Conversions run on your Mac. FFmpeg, FFprobe and WebP tools ship with the app, so you can convert offline. Otherform contacts GitHub to check for updates. Unfinished queues store file paths locally for recovery, and pasted images may be cached on disk.
+
+## Build from source
+
+Use an Apple Silicon Mac with Apple's command-line developer tools, Python 3 and Homebrew in `/opt/homebrew`. From the repository root, run
 
 ```sh
-# 1. Install build dependencies
 brew install ffmpeg webp
-
-# 2. Build and sign the app with bundled media tools
 ./build.sh
-
-# 3. Run the integration test suite
 ./test.sh
-
-# 4. Build the distributable DMG
-./scripts/create_dmg.sh
 ```
 
-## License
+Open `dist/Otherform.app` or run `./otherform --help` to use the local build.
 
-Otherform's source code is released under the [MIT License](LICENSE). See [THIRD-PARTY.md](THIRD-PARTY.md) for licenses of bundled media tools.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+[Contributing](CONTRIBUTING.md) · [MIT licence](LICENSE) · [Third-party licences](THIRD-PARTY.md) · [Release history](https://github.com/theo777s/otherform/releases)
