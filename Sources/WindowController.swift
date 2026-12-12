@@ -8,6 +8,21 @@ final class OtherformWindow: NSWindow, QLPreviewPanelDataSource, QLPreviewPanelD
     weak var model: Model?
 
     override func keyDown(with event: NSEvent) {
+        if let model, !(firstResponder is NSTextView), !model.items.isEmpty,
+           event.modifierFlags.intersection([.command,.control,.option]).isEmpty {
+            let current = model.items.firstIndex { $0.id == model.selectedID } ?? 0
+            if let delta = [123: -1, 124: 1, 125: 4, 126: -4][Int(event.keyCode)] {
+                let next = min(model.items.count-1, max(0, current + delta))
+                if event.modifierFlags.contains(.shift) {
+                    model.reorder(model.items[current].id, to: model.items[next].id)
+                } else { model.selectedID = model.items[next].id }
+                return
+            }
+            if event.keyCode == 51 && !model.busy {
+                model.removeItem(model.items[current].id)
+                return
+            }
+        }
         if event.keyCode == 49 && !(firstResponder is NSTextView) {
             if let model, !model.items.isEmpty {
                 model.toggleQuickLook()
@@ -116,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         window = win
         model.window = win
+        model.recoverInterrupted()
         NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification,
             object: win,
@@ -140,7 +156,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appMenu = NSMenu(); appItem.submenu = appMenu
         appMenu.addItem(withTitle: "About Otherform", action: #selector(about), keyEquivalent: "").target = self
         appMenu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "").target = self
-        appMenu.addItem(withTitle: "Install / Update Media Tools…", action: #selector(updateMediaTools), keyEquivalent: "").target = self
         appMenu.addItem(.separator())
         let services = NSMenuItem(title: "Services", action: nil, keyEquivalent: "")
         services.submenu = NSMenu()
@@ -185,6 +200,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Headless Finder Conversion (Windowless + Auto-Quit)
 
+    private func presentFailure(_ urls: [URL], error: Error) {
+        ensureWindowVisible()
+        if !model.busy { model.add(urls) }
+        model.message = String(error.localizedDescription.prefix(110))
+        model.updateWindowSize(animated: true)
+    }
+
     private func runHeadlessConversion(urls: [URL], target: String) {
         guard !urls.isEmpty, !target.isEmpty else { return }
         activeHeadlessJobs += 1
@@ -192,17 +214,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             if target == Model.mergePDFTargetID {
-                _ = try? Engine.mergeToPDF(urls, options: options)
+                do { _ = try Engine.mergeToPDF(urls, options: options) }
+                catch { DispatchQueue.main.async { self?.presentFailure(urls, error: error) } }
             } else {
                 let queue = OperationQueue()
                 queue.qualityOfService = .userInitiated
-                queue.maxConcurrentOperationCount = urls.count > 1 ? min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2)) : 1
+                queue.maxConcurrentOperationCount = Engine.parallelism(urls)
                 let group = DispatchGroup()
                 for url in urls {
                     group.enter()
                     queue.addOperation {
                         defer { group.leave() }
-                        _ = try? Engine.convert(url, to: target, options: options)
+                        do { _ = try Engine.convert(url, to: target, options: options) }
+                        catch { DispatchQueue.main.async { self?.presentFailure([url], error: error) } }
                     }
                 }
                 group.wait()
@@ -247,14 +271,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        var shouldOpenWindow = false
-        for url in urls {
-            if url.isFileURL {
-                shouldOpenWindow = true
-                ensureWindowVisible()
-                model.add([url])
-                continue
-            }
+        let files = urls.filter(\.isFileURL)
+        var shouldOpenWindow = !files.isEmpty
+        if !files.isEmpty {
+            ensureWindowVisible()
+            model.add(files)
+        }
+        for url in urls where !url.isFileURL {
             if url.scheme == "otherform", let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
                 let paths = components.queryItems?.filter { $0.name == "file" }.compactMap(\.value) ?? []
                 let fileURLs = paths.map { URL(fileURLWithPath: $0) }
@@ -306,10 +329,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func clearCompleted() { if !model.busy { model.clearCompleted() } }
     @objc func clearAll() { if !model.busy { model.clearAll() } }
     @objc func checkForUpdates() { model.checkForUpdates(interactive: true) }
-    @objc func updateMediaTools() {
-        let updateExisting = model.toolStatus?.allReady ?? false
-        model.installOrUpdateTools(updateExisting: updateExisting)
-    }
     @objc func about() {
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: "Otherform",

@@ -10,3 +10,5 @@ Prebuilt macOS bundles include local copies of the following open-source media t
 Apple system frameworks (`AppKit`, `SwiftUI`, `ImageIO`, `CoreGraphics`, `PDFKit`, `CoreText`, `Vision`, `FinderSync`) are provided by macOS.
 
 Corresponding third-party license texts are included inside `Otherform.app/Contents/Resources/Licenses`. Each third-party component remains governed by its own license.
+
+Each release includes MediaSources.zip. In each component folder, Source.txt lists the upstream source and available checksum or revision, and Formula.rb contains the Homebrew build recipe. The matching Otherform tag includes scripts/bundle_tools.py, which copies the binaries, adjusts library paths and signs them. The same notices and recipes are in the application’s Contents/Resources/Licenses folder.

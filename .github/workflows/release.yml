@@ -5,14 +5,13 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag (e.g. v2.0.0)"
-        required: true
 
 jobs:
   release:
     runs-on: macos-26
+    environment: release
+    env:
+      OTHERFORM_UPDATE_KEY: ${{ vars.OTHERFORM_UPDATE_KEY }}
     permissions:
       contents: write
     steps:
@@ -21,7 +20,8 @@ jobs:
       - name: Resolve version
         id: ver
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="$GITHUB_REF_NAME"
+          [[ "$GITHUB_REF_TYPE" == tag && "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]] || exit 1
           VERSION="${TAG#v}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -32,13 +32,12 @@ jobs:
       - name: Build app (with Xcode actool Assets.car)
         run: ./build.sh
 
-      - name: Bundle media tools
-        run: python3 scripts/bundle_tools.py
-
-      - name: Re-sign bundle
+      - name: Verify release identity
         run: |
-          codesign --force --sign - --entitlements Finder.entitlements dist/Otherform.app/Contents/PlugIns/OtherformFinder.appex
-          codesign --force --sign - dist/Otherform.app
+          PLIST=dist/Otherform.app/Contents/Info.plist
+          test "$(plutil -extract CFBundleShortVersionString raw -o - "$PLIST")" = "${{ steps.ver.outputs.version }}"
+          test -n "$OTHERFORM_UPDATE_KEY"
+          test "$(plutil -extract OtherformUpdateKey raw -o - "$PLIST")" = "$OTHERFORM_UPDATE_KEY"
 
       - name: Run integration tests
         run: ./test.sh
@@ -47,8 +46,21 @@ jobs:
         run: |
           DMG="Otherform-${{ steps.ver.outputs.version }}-arm64.dmg"
           ./scripts/create_dmg.sh dist/Otherform.app "$DMG"
+          hdiutil verify "$DMG"
+          mkdir -p build/verify
+          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/build/verify" "$DMG"
+          trap 'hdiutil detach "$PWD/build/verify"' EXIT
+          codesign --verify --deep --strict build/verify/Otherform.app
+          build/verify/Otherform.app/Contents/MacOS/Otherform --version
+          ditto -c -k --keepParent build/verify/Otherform.app/Contents/Resources/Licenses MediaSources.zip
           shasum -a 256 "$DMG" > "${DMG}.sha256"
           cat "${DMG}.sha256"
+
+      - name: Sign update
+        env:
+          OTHERFORM_SIGNING_KEY: ${{ secrets.OTHERFORM_SIGNING_KEY }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: swift scripts/sign_update.swift "Otherform-${VERSION}-arm64.dmg"
 
       - name: Publish GitHub Release
         env:
@@ -57,11 +69,11 @@ jobs:
           TAG="${{ steps.ver.outputs.tag }}"
           DMG="Otherform-${{ steps.ver.outputs.version }}-arm64.dmg"
           if [[ -f RELEASE_NOTES.md ]]; then
-            gh release create "$TAG" "$DMG" "${DMG}.sha256" \
+            gh release create "$TAG" "$DMG" "${DMG}.sha256" "${DMG}.sig" MediaSources.zip \
               --title "Otherform $TAG" \
               --notes-file RELEASE_NOTES.md
           else
-            gh release create "$TAG" "$DMG" "${DMG}.sha256" \
+            gh release create "$TAG" "$DMG" "${DMG}.sha256" "${DMG}.sig" MediaSources.zip \
               --title "Otherform $TAG" \
               --generate-notes
           fi

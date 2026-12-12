@@ -20,6 +20,11 @@ struct Options {
     var spectrogram = false
     var stripMetadata = false
     var targetSizeMB = 0
+    var targetSizeKB = 0
+    var allowResize = true
+    var losslessWebP = false
+    var sheetIndex: Int?
+    var byteLimit: Int { targetSizeKB > 0 ? targetSizeKB * 1000 : targetSizeMB * 1_000_000 }
     var outputDirectory: URL? = nil
 }
 
@@ -442,6 +447,85 @@ enum Engine {
         }
     }
 
+    static func parallelism(_ files: [URL]) -> Int {
+        let memory = ProcessInfo.processInfo.physicalMemory >> 30
+        let heavy = files.contains { [.video, .pdf, .table].contains(family($0)) ||
+            ((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 30_000_000 }
+        return min(heavy ? 2 : 4, max(1, Int(memory) / (heavy ? 8 : 4)), max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
+    }
+
+    private struct SourceStamp: Equatable {
+        let size: Int?
+        let modified: Date?
+        init(_ url: URL) throws {
+            let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            size = values.fileSize
+            modified = values.contentModificationDate
+        }
+        func validate(_ url: URL) throws {
+            guard let latest = try? SourceStamp(URL(fileURLWithPath: url.path)), latest == self else {
+                throw OtherformError("The source changed or disconnected. Check the original and retry.")
+            }
+        }
+    }
+
+    private static func prepare(_ directory: URL, files: [URL]) throws {
+        let fm = FileManager.default
+        for file in files {
+            guard fm.isReadableFile(atPath: file.path) else {
+                throw OtherformError("Cannot read \(file.lastPathComponent). Reconnect the drive or add the file again.")
+            }
+        }
+        let path = directory.standardizedFileURL.pathComponents
+        if path.count > 2, path[1] == "Volumes", !fm.fileExists(atPath: "/Volumes/" + path[2]) {
+            throw OtherformError("Destination disconnected. Reconnect the drive or choose another folder.")
+        }
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        guard fm.isWritableFile(atPath: directory.path) else { throw OtherformError("Choose a writable output folder.") }
+        if let free = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
+           free < 8_000_000 { throw OtherformError("Free up disk space or choose another folder.") }
+    }
+
+    static func supportsLimit(_ family: Family, _ target: String) -> Bool {
+        (family == .image && ["png","jpg","webp","avif","heic"].contains(target)) ||
+        (family == .video && ["mp4","mov","mkv","m4v","webm","avi","hevc"].contains(target))
+    }
+
+    private static func verify(_ url: URL, target: String, options: Options, workspace: URL, cancellation: Cancellation) throws {
+        try cancellation.check()
+        let error = OtherformError("Could not verify the exported \(target.uppercased()). Try another format.")
+        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        if options.byteLimit > 0 && size > options.byteLimit {
+            throw OtherformError("Couldn’t fit this file. Increase the size limit or reduce the resolution.")
+        }
+        if target == "pdf" {
+            guard let pdf = CGPDFDocument(url as CFURL), pdf.numberOfPages > 0, pdf.page(at: 1) != nil else { throw error }
+        } else if formats.first(where: { $0.id == target })?.family == .image {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 64] as CFDictionary) != nil else { throw error }
+            if options.stripMetadata, let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] {
+                let exif = props["{Exif}"] as? [String: Any] ?? [:]
+                let tiff = props["{TIFF}"] as? [String: Any] ?? [:]
+                if props["{GPS}"] != nil || ["DateTimeOriginal","BodySerialNumber","LensSerialNumber","UserComment"].contains(where: { exif[$0] != nil }) ||
+                    ["Make","Model","Artist","DateTime"].contains(where: { tiff[$0] != nil }) {
+                    throw OtherformError("Personal metadata remains. Try another image format.")
+                }
+            }
+        } else if let kind = formats.first(where: { $0.id == target })?.family, kind == .video || kind == .audio {
+            let probe = MediaEngine.probe(url, workspace: workspace, cancellation: cancellation)
+            guard kind == .video ? probe.videoCodec != nil : probe.audioCodec != nil else { throw error }
+            if options.stripMetadata && probe.personalTags { throw OtherformError("Personal metadata remains. Try another media format.") }
+        } else if ["xlsx","docx","odt"].contains(target) {
+            try run(URL(fileURLWithPath: "/usr/bin/unzip"), ["-tqq",url.path], workspace: workspace, cancellation: cancellation)
+        } else if target == "json" {
+            _ = try JSONSerialization.jsonObject(with: Data(contentsOf: url), options: .fragmentsAllowed)
+        } else if target == "plist" {
+            _ = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil)
+        } else if ["txt","csv","tsv","md","html","yaml","xml","srt","vtt"].contains(target) {
+            _ = try DataEngine.loadUTF8(url)
+        }
+    }
+
     // MARK: - Top-level Convert Dispatcher
 
     static func convert(
@@ -455,10 +539,15 @@ enum Engine {
         let fm = FileManager.default
         guard fm.isReadableFile(atPath: input.path),
               !(try input.resourceValues(forKeys: [.isDirectoryKey]).isDirectory ?? false) else {
-            throw OtherformError("Choose a readable file, not a folder.")
+            throw OtherformError("Cannot read this file. Reconnect the drive or select a readable file.")
         }
         guard targets(input).contains(where: { $0.id == target }) else {
             throw OtherformError("No available conversion from \(input.pathExtension.uppercased()) to \(target.uppercased()). Check the conversion tools.")
+        }
+        guard (0...(Int.max / 1_000_000)).contains(options.targetSizeMB),
+              (0...(Int.max / 1000)).contains(options.targetSizeKB),
+              options.byteLimit == 0 || supportsLimit(family(input), target) else {
+            throw OtherformError("Invalid target size in MB.")
         }
         guard (1...100).contains(options.quality),
               (36...600).contains(options.dpi),
@@ -468,7 +557,10 @@ enum Engine {
         }
 
         let directory = options.outputDirectory ?? input.deletingLastPathComponent()
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "Converting files")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
+        try prepare(directory, files: [input])
+        let stamp = try SourceStamp(input)
 
         // Stage on the output volume for atomic final moves. Never expose partial conversions.
         let workspace = directory.appendingPathComponent(".otherform-" + UUID().uuidString, isDirectory: true)
@@ -489,8 +581,7 @@ enum Engine {
             try DocumentEngine.convertImage(input, to: target, options: options, workspace: workspace, cancellation: cancellation, output: out)
             staged = [(out, "")]
         case .table:
-            try DataEngine.convert(input, to: target, workspace: workspace, cancellation: cancellation, output: out)
-            staged = [(out, "")]
+            staged = try DataEngine.convert(input, to: target, workspace: workspace, cancellation: cancellation, output: out, sheetIndex: options.sheetIndex)
         case .document:
             staged = try DocumentEngine.convertDocument(input, to: target, workspace: workspace, cancellation: cancellation, output: out)
         case .video, .audio, .subtitle:
@@ -502,15 +593,18 @@ enum Engine {
         try cancellation.check()
         guard !staged.isEmpty else { throw OtherformError("No output was produced.") }
         for (file, _) in staged {
+            try verify(file, target: target, options: options, workspace: workspace, cancellation: cancellation)
             guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                  (size > 0 || target == "txt" || target == "md") else {
+                  (size > 0 || ["txt","md","csv","tsv"].contains(target)) else {
                 throw OtherformError("The engine produced an empty output.")
             }
         }
 
+        try stamp.validate(input)
         var outputs: [URL] = []
         do {
             for (file, suffix) in staged {
+                try cancellation.check()
                 var moved = false
                 for _ in 0..<100 {
                     let dest = uniqueDestination(input, ext: outExt, dir: directory, suffix: suffix)
@@ -547,7 +641,10 @@ enum Engine {
         }
         let fm = FileManager.default
         let directory = options.outputDirectory ?? inputs[0].deletingLastPathComponent()
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "Converting files")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
+        try prepare(directory, files: inputs)
+        let stamps = try inputs.map(SourceStamp.init)
 
         let workspace = directory.appendingPathComponent(".otherform-merge-" + UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: workspace, withIntermediateDirectories: false)
@@ -557,6 +654,8 @@ enum Engine {
         try DocumentEngine.mergeToPDF(inputs, options: options, workspace: workspace, cancellation: cancellation, output: staged, progress: progress)
         try cancellation.check()
 
+        for (stamp, input) in zip(stamps, inputs) { try stamp.validate(input) }
+        try verify(staged, target: "pdf", options: options, workspace: workspace, cancellation: cancellation)
         for _ in 0..<100 {
             let dest = uniqueDestination(inputs[0], ext: "pdf", dir: directory, suffix: "-merged")
             if renamex_np(staged.path, dest.path, UInt32(RENAME_EXCL)) == 0 {

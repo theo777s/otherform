@@ -30,7 +30,7 @@ brew install --cask theo777s/tap/otherform
 2. Drag **Otherform** down into **Applications**.
 3. Launch **Otherform** from Applications.
 
-> **Note:** This open-source release is ad-hoc signed rather than notarized with a paid Apple Developer ID. On first DMG launch, click **Done**, then open **System Settings → Privacy & Security → Open Anyway** (or run `xattr -cr /Applications/Otherform.app`). Homebrew installs handle this automatically.
+The app is ad-hoc signed. macOS may require approval in **System Settings → Privacy & Security** on first launch. Starting with 2.2.0, official builds verify an Ed25519 signature on downloaded in-app updates before opening the DMG.
 
 ## Supported Conversions
 
@@ -47,7 +47,10 @@ brew install --cask theo777s/tap/otherform
 
 ## Highlights
 
-- **100% local & private:** Zero network access; `ffmpeg` is restricted to `-protocol_whitelist file,pipe` and `textutil` runs with `-noload -nostore`.
+- **Local conversions** run offline with bundled FFmpeg and WebP. The app contacts GitHub for update checks.
+- **Compression** supports custom KB and MB limits for selected images and videos. Every limited export is checked before saving. PNG can shrink by reducing dimensions with permission.
+- **File queue** supports reordering, retry, Convert Again and selectable output folders. Interrupted queues temporarily store unfinished source paths on this Mac.
+- **Track and worksheet selection** keeps compatible audio and subtitle tracks in videos and exports individual or multiple Excel worksheets as data tables.
 - **Hardware-accelerated:** Uses Apple Silicon `VideoToolbox` (`h264_videotoolbox`, `hevc_videotoolbox`, `prores_videotoolbox`) and smart stream-copy remuxing (`-c copy`) whenever codecs already match.
 - **Safe atomic writes:** Conversions stage in a temporary folder on the destination volume and move into place atomically with `RENAME_EXCL` — originals are never overwritten.
 - **Finder & CLI included:** Right-click any file in Finder (*Otherform* submenu or *Services*) or convert from Terminal:
@@ -67,11 +70,11 @@ brew install --cask theo777s/tap/otherform
 Requires macOS 14+ (macOS 26+ for native Liquid Glass) on Apple Silicon with Apple's Swift command-line tools.
 
 ```sh
-# 1. Build Otherform.app and OtherformFinder.appex
-./build.sh
+# 1. Install build dependencies
+brew install ffmpeg webp
 
-# 2. (Optional) Bundle Homebrew ffmpeg/ffprobe/cwebp/dwebp into dist/Otherform.app
-python3 scripts/bundle_tools.py
+# 2. Build and sign the app with bundled media tools
+./build.sh
 
 # 3. Run the integration test suite
 ./test.sh

@@ -70,7 +70,11 @@ struct QueueItem: Identifiable, Equatable {
 final class Model: ObservableObject {
     static let mergePDFTargetID = "merge-pdf"
 
-    @Published var items: [QueueItem] = []
+    @Published var items: [QueueItem] = [] {
+        didSet {
+            if oldValue.count != items.count || oldValue.first?.id != items.first?.id { sheetNumber = "" }
+        }
+    }
     @Published var choices: [Format] = []
     @Published var target = "png"
     @Published var quality = 85.0
@@ -81,7 +85,65 @@ final class Model: ObservableObject {
     @Published var firstFrame = false
     @Published var spectrogram = false
     @Published var stripMetadata = false
-    @Published var targetSizeMB = 0
+    @Published var limitText = ""
+    @Published var limitUnit = 1000
+    @Published var allowResize = false
+    @Published var losslessWebP = false
+    @Published var sheetNumber = ""
+    @Published var completionSound = UserDefaults.standard.bool(forKey: "completionSound") {
+        didSet { UserDefaults.standard.set(completionSound, forKey: "completionSound") }
+    }
+    var activeFiles: [QueueItem] { pending == 0 ? items : items.filter { $0.state != .done } }
+    var canLimit: Bool { !activeFiles.isEmpty && activeFiles.allSatisfy { Engine.supportsLimit($0.family, target) } }
+    var limitKB: Int {
+        guard canLimit, !limitText.isEmpty else { return 0 }
+        guard let n = Double(limitText.replacingOccurrences(of: ",", with: ".")), n.isFinite,
+              n * Double(limitUnit) >= 1, n * Double(limitUnit) <= 1_000_000_000 else { return -1 }
+        return Int((n * Double(limitUnit)).rounded(.down))
+    }
+    var hasWorkbook: Bool { activeFiles.contains { $0.ext.lowercased() == "xlsx" } }
+    var invalidOptions: Bool { limitKB < 0 || (hasWorkbook && !sheetNumber.isEmpty && (Int(sheetNumber) ?? 0) < 1) }
+    private let recoveryKey = "unfinishedConversions"
+    func recoverInterrupted() {
+        guard let paths = UserDefaults.standard.stringArray(forKey: recoveryKey), !paths.isEmpty else { return }
+        UserDefaults.standard.removeObject(forKey: recoveryKey)
+        add(paths.map { URL(fileURLWithPath: $0) })
+        message = "Interrupted files restored. Check the options and convert again."
+        updateWindowSize(animated: false)
+    }
+    private func remember(_ urls: [URL]) {
+        UserDefaults.standard.set(urls.map { $0.path }, forKey: recoveryKey)
+    }
+    private func finish(_ ids: [UUID]) {
+        UserDefaults.standard.removeObject(forKey: recoveryKey)
+        let completedIDs = Set(ids)
+        let batch = items.filter { completedIDs.contains($0.id) }
+        if completionSound && !batch.isEmpty && batch.allSatisfy({ $0.state == .done }) {
+            NSSound(named: "Pop")?.play()
+        }
+        if batch.contains(where: { $0.state == .failed }) {
+            message = "Some files failed. Click the warning for details or retry."
+        }
+        busy = false
+        cancellation = nil
+        refreshChoices()
+    }
+    func resetItem(_ id: UUID) {
+        update(id) {
+            $0.state = .ready
+            $0.error = nil
+            $0.progress = 0
+            $0.outputs = []
+            $0.outputBytes = 0
+            $0.outputExists = true
+        }
+    }
+    func reorder(_ source: UUID, to dest: UUID) {
+        guard !busy, source != dest, let i = items.firstIndex(where: { $0.id == source }),
+              let j = items.firstIndex(where: { $0.id == dest }) else { return }
+        let moved = items.remove(at: i)
+        items.insert(moved, at: j)
+    }
     @Published var outputDirectory: URL? = nil
     @Published var busy = false
     @Published var dropActive = false
@@ -90,7 +152,6 @@ final class Model: ObservableObject {
     @Published var availableUpdate: ReleaseUpdate? = nil
     @Published var updatingStatus: String? = nil
     @Published var toolStatus: ToolStatus? = nil
-    @Published var toolInstallStatus: String? = nil
     @Published var toolBannerDismissed = false
     @Published var finderExtensionEnabled = false
 
@@ -107,7 +168,6 @@ final class Model: ObservableObject {
     }
 
     var shouldShowToolBanner: Bool {
-        if toolInstallStatus != nil { return true }
         guard let status = toolStatus, !status.allReady, !toolBannerDismissed else { return false }
         return true
     }
@@ -137,8 +197,8 @@ final class Model: ObservableObject {
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
         guard (try? p.run()) != nil else { return false }
-        p.waitUntilExit()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
         let out = String(data: data, encoding: .utf8) ?? ""
         return out.split(whereSeparator: \.isNewline).contains { line in
             line.trimmingCharacters(in: .whitespaces).hasPrefix("+")
@@ -153,8 +213,10 @@ final class Model: ObservableObject {
             p.arguments = ["-e", enable ? "use" : "ignore", "-i", "dev.otherform.app.finder"]
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
-            try? p.run()
-            p.waitUntilExit()
+            do { try p.run(); p.waitUntilExit() } catch {
+                DispatchQueue.main.async { self.message = "Open System Settings to change the Finder extension." }
+                return
+            }
             let nowEnabled = Self.checkFinderExtensionEnabled()
             DispatchQueue.main.async {
                 self.finderExtensionEnabled = nowEnabled
@@ -174,37 +236,9 @@ final class Model: ObservableObject {
             let status = DependencyManager.inspect()
             DispatchQueue.main.async {
                 self.toolStatus = status
+                self.toolBannerDismissed = false
                 self.refreshChoices()
             }
-        }
-    }
-
-    func installOrUpdateTools(updateExisting: Bool) {
-        guard toolInstallStatus == nil else { return }
-        toolBannerDismissed = false
-        toolInstallStatus = updateExisting ? "Checking media tools…" : "Installing media tools…"
-        updateWindowSize(animated: true)
-
-        DependencyManager.installOrUpdate(
-            updateExisting: updateExisting,
-            status: { [weak self] text in
-                self?.toolInstallStatus = text
-                self?.updateWindowSize(animated: true)
-            }
-        ) { [weak self] result in
-            guard let self else { return }
-            self.toolInstallStatus = nil
-            switch result {
-            case .success(let status):
-                self.toolStatus = status
-                self.refreshChoices()
-                self.message = status.allReady
-                    ? "FFmpeg & WebP tools are ready."
-                    : "Installed available tools (\(status.missingNames.joined(separator: ", ")) still missing)."
-            case .failure(let error):
-                self.message = "Tool install failed: \(error.localizedDescription)"
-            }
-            self.updateWindowSize(animated: true)
         }
     }
 
@@ -230,7 +264,7 @@ final class Model: ObservableObject {
         if items.isEmpty {
             targetHeight = 360 + bannerH
         } else {
-            let fileTileCount = items.count + (busy ? 0 : 1)
+            let fileTileCount = items.count + 1
             let fileRows = min(2, max(1, Int(ceil(Double(fileTileCount) / 4.0))))
             let fileCanvasH: CGFloat = CGFloat(fileRows) * 116 + CGFloat(max(0, fileRows - 1)) * 10 + 24
 
@@ -243,7 +277,8 @@ final class Model: ObservableObject {
 
         let current = window.frame
         if abs(current.height - targetHeight) < 1 && abs(current.width - width) < 1 { return }
-        let newOriginY = current.origin.y + (current.height - targetHeight)
+        let screen = window.screen?.visibleFrame ?? current
+        let newOriginY = max(screen.minY, min(current.maxY, screen.maxY) - targetHeight)
         let newFrame = NSRect(x: current.origin.x, y: newOriginY, width: width, height: targetHeight)
         let shouldAnimate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if shouldAnimate {
@@ -334,7 +369,7 @@ final class Model: ObservableObject {
             .appendingPathComponent("Otherform/Clipboard", isDirectory: true)
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("OtherformClipboard", isDirectory: true)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        let stamp = Self.clipboardFormatter.string(from: Date())
+        let stamp = Self.clipboardFormatter.string(from: Date()) + "-" + UUID().uuidString.prefix(6)
 
         // 2. Copied image or screenshot
         if let pngData = pb.data(forType: .png) {
@@ -389,7 +424,7 @@ final class Model: ObservableObject {
         guard !items.isEmpty else { return nil }
         let item = items.first(where: { $0.id == selectedID }) ?? items.first
         guard let item else { return nil }
-        if item.state == .done, item.outputExists, let first = item.outputs.first {
+        if item.state == .done, item.outputExists, let first = item.outputs.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
             return first
         }
         return FileManager.default.fileExists(atPath: item.url.path) ? item.url : nil
@@ -432,6 +467,7 @@ final class Model: ObservableObject {
 
     func removeItem(_ id: UUID) {
         items.removeAll { $0.id == id }
+        if items.isEmpty { limitText = ""; losslessWebP = false; allowResize = false }
         if selectedID == id { selectedID = items.first?.id }
         message = ""
         refreshChoices()
@@ -447,6 +483,9 @@ final class Model: ObservableObject {
     }
 
     func clearAll() {
+        limitText = ""
+        allowResize = false
+        losslessWebP = false
         items.removeAll()
         selectedID = nil
         message = ""
@@ -483,8 +522,14 @@ final class Model: ObservableObject {
 
     // MARK: - Parallel Batch Conversion & Multi-File PDF Merge
 
-    func start() {
-        guard !busy, !target.isEmpty, pending > 0 else { return }
+    func start(only id: UUID? = nil) {
+        guard !busy, updatingStatus == nil, !target.isEmpty, !invalidOptions, !items.isEmpty else { return }
+        if let id {
+            guard target != Self.mergePDFTargetID else { return }
+            resetItem(id)
+        } else if pending == 0 {
+            for id in items.map(\.id) { resetItem(id) }
+        }
 
         var options = Options()
         options.quality = Int(quality)
@@ -495,7 +540,10 @@ final class Model: ObservableObject {
         options.firstFrame = firstFrame
         options.spectrogram = spectrogram
         options.stripMetadata = stripMetadata
-        options.targetSizeMB = targetSizeMB
+        options.targetSizeKB = limitKB
+        options.allowResize = allowResize
+        options.losslessWebP = target == "webp" && losslessWebP
+        options.sheetIndex = Int(sheetNumber)
         options.outputDirectory = outputDirectory
 
         if target == Self.mergePDFTargetID {
@@ -503,8 +551,8 @@ final class Model: ObservableObject {
             return
         }
 
-        let indices = items.indices.filter { items[$0].state != .done }
-        guard indices.allSatisfy({ Engine.targets(items[$0].url).contains(where: { $0.id == target }) }) else {
+        let indices = items.indices.filter { items[$0].state != .done && (id == nil || items[$0].id == id) }
+        guard !indices.isEmpty, indices.allSatisfy({ Engine.targets(items[$0].url).contains(where: { $0.id == target }) }) else {
             message = "Choose an output format supported by every pending file."
             return
         }
@@ -514,11 +562,13 @@ final class Model: ObservableObject {
         cancellation = token
 
         let jobs = indices.map { (items[$0].id, items[$0].url) }
+        let jobIDs = Set(jobs.map { $0.0 })
+        remember(jobs.map { $0.1 })
         let selectedTarget = target
 
         let queue = OperationQueue()
         queue.qualityOfService = .userInitiated
-        queue.maxConcurrentOperationCount = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+        queue.maxConcurrentOperationCount = Engine.parallelism(jobs.map { $0.1 })
 
         DispatchQueue.global(qos: .userInitiated).async {
             let group = DispatchGroup()
@@ -526,7 +576,12 @@ final class Model: ObservableObject {
                 group.enter()
                 queue.addOperation {
                     defer { group.leave() }
-                    if token.isCancelled { return }
+                    if token.isCancelled {
+                        DispatchQueue.main.async {
+                            self.update(id) { $0.state = .cancelled; $0.error = nil; $0.progress = 0 }
+                        }
+                        return
+                    }
                     DispatchQueue.main.async {
                         self.update(id) { $0.state = .converting; $0.error = nil; $0.progress = 0.02 }
                     }
@@ -547,6 +602,7 @@ final class Model: ObservableObject {
                                 $0.outputExists = true
                                 $0.progress = 1.0
                             }
+                            self.remember(self.items.filter { item in item.state != .done && jobIDs.contains(item.id) }.map(\.url))
                         }
                     } catch {
                         DispatchQueue.main.async {
@@ -560,10 +616,7 @@ final class Model: ObservableObject {
             }
             group.wait()
             DispatchQueue.main.async {
-                self.busy = false
-                self.cancellation = nil
-                self.message = ""
-                self.refreshChoices()
+                self.finish(jobs.map { $0.0 })
             }
         }
     }
@@ -578,6 +631,7 @@ final class Model: ObservableObject {
 
         let ids = indices.map { items[$0].id }
         let urls = indices.map { items[$0].url }
+        remember(urls)
 
         DispatchQueue.global(qos: .userInitiated).async {
             DispatchQueue.main.async {
@@ -616,9 +670,7 @@ final class Model: ObservableObject {
                 }
             }
             DispatchQueue.main.async {
-                self.busy = false
-                self.cancellation = nil
-                self.refreshChoices()
+                self.finish(ids)
             }
         }
     }
@@ -651,7 +703,7 @@ final class Model: ObservableObject {
     }
 
     func installAvailableUpdate() {
-        guard let update = availableUpdate else { return }
+        guard !busy, updatingStatus == nil, let update = availableUpdate else { return }
         Updater.downloadAndInstall(update, status: { [weak self] text in
             self?.updatingStatus = text
             self?.updateWindowSize(animated: true)
@@ -659,6 +711,7 @@ final class Model: ObservableObject {
             guard let self else { return }
             self.updatingStatus = nil
             if case .failure(let error) = result {
+                self.availableUpdate = nil
                 self.message = "Update failed: \(error.localizedDescription)"
             }
             self.updateWindowSize(animated: true)

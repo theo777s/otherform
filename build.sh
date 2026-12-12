@@ -46,5 +46,7 @@ swiftc -swift-version 5 -O -module-name OtherformFinder -module-cache-path "$ROO
   "${ENGINE_SRCS[@]}" "$ROOT/Sources/FinderExtension.swift" \
   -o "$EXT/Contents/MacOS/OtherformFinder"
 /usr/bin/codesign --force --sign - --entitlements "$ROOT/Finder.entitlements" "$EXT"
+python3 "$ROOT/scripts/bundle_tools.py"
 /usr/bin/codesign --force --sign - "$APP"
+/usr/bin/codesign --verify --deep --strict "$APP"
 echo "Built $APP"

@@ -2,6 +2,13 @@ import Foundation
 
 struct MediaProbe {
     var duration: Double = 0
+    var videoCount = 0
+    var audioCount = 0
+    var subtitles: [String] = []
+    var personalTags = false
+    var languages = [String: String]()
+    var hdr = false
+    var channelCounts: [Int] = []
     var videoCodec: String? = nil
     var audioCodec: String? = nil
 }
@@ -15,7 +22,7 @@ enum MediaEngine {
         do {
             try Engine.run(
                 ffprobe,
-                ["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", input.path],
+                ["-protocol_whitelist", "file,pipe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", input.path],
                 workspace: workspace,
                 cancellation: cancellation,
                 stdout: outURL
@@ -23,6 +30,13 @@ enum MediaEngine {
             let data = try Data(contentsOf: outURL)
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return MediaProbe() }
             var result = MediaProbe()
+            func personal(_ entry: [String: Any]?) -> Bool {
+                let tags = entry?["tags"] as? [String: String] ?? [:]
+                return tags.keys.contains { key in
+                    ["location","gps","author","artist","creation_time","make","model","serial","com.apple.quicktime"].contains { key.lowercased().contains($0) }
+                }
+            }
+            result.personalTags = personal(json["format"] as? [String: Any])
             if let format = json["format"] as? [String: Any],
                let durStr = format["duration"] as? String,
                let dur = Double(durStr), dur.isFinite, dur > 0 {
@@ -32,7 +46,21 @@ enum MediaEngine {
                 for s in streams {
                     let type = s["codec_type"] as? String
                     let codec = s["codec_name"] as? String
-                    if type == "video" && result.videoCodec == nil { result.videoCodec = codec }
+                    result.personalTags = result.personalTags || personal(s)
+                    if let language = (s["tags"] as? [String: String])?["language"] {
+                        if type == "audio" { result.languages["a:\(result.audioCount)"] = language }
+                        if type == "subtitle" { result.languages["s:\(result.subtitles.count)"] = language }
+                    }
+                    if type == "audio" {
+                        result.audioCount += 1
+                        result.channelCounts.append(s["channels"] as? Int ?? 0)
+                    }
+                    if type == "subtitle" { result.subtitles.append(codec ?? "unknown") }
+                    if ["smpte2084","arib-std-b67"].contains(s["color_transfer"] as? String ?? "") { result.hdr = true }
+                    if type == "video", (s["disposition"] as? [String: Any])?["attached_pic"] as? Int != 1 {
+                        result.videoCount += 1
+                        if result.videoCodec == nil { result.videoCodec = codec }
+                    }
                     if type == "audio" && result.audioCodec == nil { result.audioCodec = codec }
                 }
             }
@@ -169,7 +197,7 @@ enum MediaEngine {
 
         let info = probe(input, workspace: workspace, cancellation: cancellation)
         let baseArgs = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-protocol_whitelist", "file,pipe", "-i", input.path]
-        let metaArgs = options.stripMetadata ? ["-map_metadata", "-1"] : []
+        let metaArgs = options.stripMetadata ? ["-map_metadata", "-1", "-map_metadata:s", "-1"] : []
 
         // Audio output (from Audio or Video)
         if targetFamily == .audio {
@@ -200,58 +228,87 @@ enum MediaEngine {
             return [(out, "")]
         }
 
+        guard info.videoCodec != nil else { throw OtherformError("Cannot read the video. Check the source file and media tools.") }
+        let mapping = ["-map", "0:V", "-map", "0:a?", "-map", "0:s?"]
+        var captions: [String] = []
+        if options.stripMetadata {
+            // Keep language labels while discarding other per-stream tags.
+            for (stream, language) in info.languages {
+                captions += ["-metadata:s:" + stream, "language=" + language]
+            }
+        }
+        for (index, codec) in info.subtitles.enumerated() {
+            let text = ["subrip","ass","ssa","mov_text","text","webvtt"].contains(codec)
+            let encoder: String
+            switch target {
+            case "mkv": encoder = ["mov_text","text"].contains(codec) ? "srt" : "copy"
+            case "webm" where text: encoder = "webvtt"
+            case "mp4","mov","m4v","hevc","prores":
+                guard text else { throw OtherformError("Image subtitles need MKV. Choose MKV to keep them.") }
+                encoder = "mov_text"
+            default: throw OtherformError("Choose MKV to preserve the subtitle tracks.")
+            }
+            captions += ["-c:s:\(index)", encoder]
+        }
+        func verifiedTracks() throws {
+            let encoded = probe(out, workspace: workspace, cancellation: cancellation)
+            try cancellation.check()
+            guard encoded.videoCount == info.videoCount, encoded.audioCount == info.audioCount, encoded.subtitles.count == info.subtitles.count,
+                  !zip(encoded.channelCounts, info.channelCounts).contains(where: { $0 < $1 }) else {
+                throw OtherformError("This format can’t retain all tracks or channels. Try MKV.")
+            }
+        }
+
         // Video -> Video: Smart Stream-Copy Remuxing when codecs already match and no resize/custom quality/target cap
         if canStreamCopy(inputExt: input.pathExtension.lowercased(), target: target, info: info, options: options) {
-            var copyArgs = baseArgs + ["-map", "0:v:0", "-map", "0:a:0?", "-sn"] + metaArgs + ["-c", "copy"]
+            var copyArgs = baseArgs + mapping + metaArgs + ["-c", "copy"] + captions
             if ["mp4", "mov", "m4v", "hevc"].contains(target) { copyArgs += ["-movflags", "+faststart"] }
             copyArgs.append(out.path)
             if (try? Engine.runFFmpeg(ffmpeg, copyArgs, duration: info.duration, workspace: workspace, cancellation: cancellation, progress: progress)) != nil {
+                try verifiedTracks()
                 return [(out, "")]
             }
             try? FileManager.default.removeItem(at: out)
         }
+        if info.videoCount > 1 { throw OtherformError("Multiple video tracks need stream copy. Try MKV at original size without a limit.") }
+        if info.hdr { throw OtherformError("Re-encoding would lose HDR. Try MKV with original size, default quality and no limit.") }
 
         // Video -> Video: Hardware VideoToolbox first (Apple Silicon Media Engine), with automatic software fallback
         let vf = options.maxDimension > 0
             ? "scale='min(\(options.maxDimension),iw)':'min(\(options.maxDimension),ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
             : "pad=ceil(iw/2)*2:ceil(ih/2)*2"
 
-        let targetBitrate = targetVideoBitrateKbps(targetSizeMB: options.targetSizeMB, duration: info.duration)
-
-        if let hwArgs = hardwareVideoArgs(for: target, quality: options.quality, vf: vf, targetBitrate: targetBitrate) {
-            var args = baseArgs + ["-map", "0:v:0", "-map", "0:a:0?", "-sn"] + metaArgs + hwArgs
-            if ["mp4", "mov", "m4v", "hevc", "prores"].contains(target) { args += ["-movflags", "+faststart"] }
-            args.append(out.path)
-            do {
-                try Engine.runFFmpeg(ffmpeg, args, duration: info.duration, workspace: workspace, cancellation: cancellation, progress: progress)
-                return [(out, "")]
-            } catch {
-                if cancellation.isCancelled { throw error }
-                try? FileManager.default.removeItem(at: out)
-                // Fall through cleanly to software encoder
+        let limit = options.byteLimit
+        var budget = limit > 0 && info.duration > 0 ? min(500_000, Double(limit) * 0.00736 / info.duration) : 0
+        let audio = budget < 400 ? 64 : 128
+        let reserved = info.audioCount * audio
+        for attempt in 0..<(limit == 0 ? 1 : 3) {
+            try cancellation.check()
+            let rate: (video: Int, audio: Int)? = budget > 0 ? (max(32, Int(budget) - reserved), audio) : nil
+            let filter = attempt > 0 && options.allowResize
+                ? vf + ",scale=trunc(iw*0.\(attempt == 1 ? 75 : 5)/2)*2:trunc(ih*0.\(attempt == 1 ? 75 : 5)/2)*2" : vf
+            let hw = hardwareVideoArgs(for: target, quality: options.quality, vf: filter, targetBitrate: rate)
+            let sw = softwareVideoArgs(for: target, quality: options.quality, vf: filter, targetBitrate: rate)
+            func encode(_ codec: [String]) throws {
+                var args = baseArgs + mapping + metaArgs + codec + captions
+                if ["mp4","mov","m4v","hevc","prores"].contains(target) { args += ["-movflags", "+faststart"] }
+                try Engine.runFFmpeg(ffmpeg, args + [out.path], duration: info.duration, workspace: workspace, cancellation: cancellation) {
+                    progress(limit == 0 ? $0 : min(0.97, (Double(attempt) + $0) / 3))
+                }
             }
+            if let hw, attempt == 0 {
+                do { try encode(hw) } catch { try cancellation.check(); try encode(sw) }
+            } else { try encode(sw) }
+            let bytes = try FileManager.default.attributesOfItem(atPath: out.path)[.size] as? Int ?? 0
+            if limit == 0 || bytes <= limit || attempt == 2 { break }
+            budget *= min(0.9, Double(limit) / Double(bytes) * 0.95)
         }
-
-        var swArgs = baseArgs + ["-map", "0:v:0", "-map", "0:a:0?", "-sn"] + metaArgs + softwareVideoArgs(for: target, quality: options.quality, vf: vf, targetBitrate: targetBitrate)
-        if ["mp4", "mov", "m4v", "hevc", "prores"].contains(target) { swArgs += ["-movflags", "+faststart"] }
-        swArgs.append(out.path)
-        try Engine.runFFmpeg(ffmpeg, swArgs, duration: info.duration, workspace: workspace, cancellation: cancellation, progress: progress)
+        try verifiedTracks()
         return [(out, "")]
     }
 
-    // MARK: - Codec & Remux Helpers
-
-    private static func targetVideoBitrateKbps(targetSizeMB: Int, duration: Double) -> (video: Int, audio: Int)? {
-        guard targetSizeMB > 0, duration > 0.2 else { return nil }
-        let totalBits = Double(targetSizeMB) * 8_000_000.0 * 0.92
-        let totalKbps = Int(totalBits / duration / 1000.0)
-        let audioKbps = totalKbps < 400 ? 64 : 128
-        let videoKbps = max(120, totalKbps - audioKbps)
-        return (videoKbps, audioKbps)
-    }
-
     private static func canStreamCopy(inputExt: String, target: String, info: MediaProbe, options: Options) -> Bool {
-        guard options.maxDimension == 0, options.quality == 85, options.targetSizeMB == 0, inputExt != target else { return false }
+        guard options.maxDimension == 0, options.quality == 85, options.byteLimit == 0, inputExt != target else { return false }
         guard let v = info.videoCodec else { return false }
         let a = info.audioCodec
         switch target {

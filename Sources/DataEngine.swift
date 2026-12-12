@@ -3,7 +3,7 @@ import Foundation
 enum DataEngine {
     // MARK: - Public entry point
 
-    static func convert(_ input: URL, to target: String, workspace: URL, cancellation: Cancellation, output: URL) throws {
+    static func convert(_ input: URL, to target: String, workspace: URL, cancellation: Cancellation, output: URL, sheetIndex: Int? = nil) throws -> [(URL, String)] {
         try cancellation.check()
         let ext = input.pathExtension.lowercased()
         let rows: [[String]]
@@ -22,13 +22,22 @@ enum DataEngine {
         case "plist":
             rows = try parsePlist(try Data(contentsOf: input))
         case "xlsx":
-            rows = try parseXLSX(input, workspace: workspace, cancellation: cancellation)
+            return try exportWorkbook(input, workspace: workspace, cancellation: cancellation, sheetIndex: sheetIndex) { rows, index, suffix in
+                let file = workspace.appendingPathComponent("sheet-\(index)." + target)
+                try write(rows, input: input, target: target, workspace: workspace, cancellation: cancellation, output: file)
+                return (file, suffix)
+            }
         default:
             throw OtherformError("Unsupported data input format: \(ext.uppercased()).")
         }
 
         try cancellation.check()
 
+        try write(rows, input: input, target: target, workspace: workspace, cancellation: cancellation, output: output)
+        return [(output, "")]
+    }
+
+    private static func write(_ rows: [[String]], input: URL, target: String, workspace: URL, cancellation: Cancellation, output: URL) throws {
         switch target {
         case "csv":
             try writeDelimited(rows, separator: ",", to: output)
@@ -390,6 +399,7 @@ enum DataEngine {
     private static func columnIndex(fromCellRef ref: String) -> Int {
         var index = 0
         for scalar in ref.unicodeScalars {
+            if index > 16384 { return 16384 }
             if scalar.value >= 65 && scalar.value <= 90 {
                 index = index * 26 + Int(scalar.value - 64)
             } else if scalar.value >= 97 && scalar.value <= 122 {
@@ -412,7 +422,23 @@ enum DataEngine {
         return result
     }
 
-    static func parseXLSX(_ input: URL, workspace: URL, cancellation: Cancellation) throws -> [[String]] {
+    static func sheetNames(_ input: URL) -> [String] {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let file = directory.appendingPathComponent("workbook.xml")
+            try Engine.run(URL(fileURLWithPath: "/usr/bin/unzip"), ["-p", input.path, "xl/workbook.xml"],
+                           workspace: directory, cancellation: Cancellation(), stdout: file)
+            let xml = try XMLDocument(contentsOf: file, options: [.nodeLoadExternalEntitiesNever])
+            return try xml.nodes(forXPath: "//*[local-name()='sheets']/*[local-name()='sheet']").map {
+                ($0 as? XMLElement)?.attribute(forName: "name")?.stringValue ?? "Sheet"
+            }
+        } catch { return [] }
+    }
+
+    private static func exportWorkbook(_ input: URL, workspace: URL, cancellation: Cancellation, sheetIndex: Int?,
+        emit: ([[String]], Int, String) throws -> (URL, String)) throws -> [(URL, String)] {
         let extractDir = workspace.appendingPathComponent("xlsx-in", isDirectory: true)
         try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
         try Engine.run(
@@ -447,11 +473,40 @@ enum DataEngine {
             let parser = XMLParser(data: sharedData)
             parser.delegate = delegate
             parser.parse()
+            guard parser.parserError == nil else { throw OtherformError("Cannot read workbook text.") }
             sharedStrings = delegate.strings
         }
 
-        // 2. Find first worksheet
-        let sheetURL = extractDir.appendingPathComponent("xl/worksheets/sheet1.xml")
+        let xl = extractDir.appendingPathComponent("xl")
+        let book = try XMLDocument(contentsOf: xl.appendingPathComponent("workbook.xml"), options: [.nodeLoadExternalEntitiesNever])
+        let links = try XMLDocument(contentsOf: xl.appendingPathComponent("_rels/workbook.xml.rels"), options: [.nodeLoadExternalEntitiesNever])
+        var paths = [String: String]()
+        for case let rel as XMLElement in links.rootElement()?.children ?? [] {
+            if let id = rel.attribute(forName: "Id")?.stringValue, let path = rel.attribute(forName: "Target")?.stringValue,
+               rel.attribute(forName: "Type")?.stringValue?.hasSuffix("/worksheet") == true {
+                paths[id] = path.hasPrefix("/xl/") ? String(path.dropFirst(4)) : path
+            }
+        }
+        let sheets = try book.nodes(forXPath: "//*[local-name()='sheets']/*[local-name()='sheet']").compactMap { $0 as? XMLElement }
+        var results = [(URL,String)]()
+        for (idx, sheet) in sheets.enumerated() {
+            try cancellation.check()
+            if let sheetIndex, idx + 1 != sheetIndex { continue }
+            guard let id = sheet.attributes?.first(where: { $0.localName == "id" })?.stringValue,
+                  let path = paths[id], path.hasPrefix("worksheets/"), !path.contains("..") else {
+                throw OtherformError("Cannot resolve worksheet \(idx+1). Choose a data sheet.")
+            }
+            let sheetURL = xl.appendingPathComponent(path)
+            let name = sheet.attribute(forName: "name")?.stringValue ?? "Sheet"
+            let safe = String(name.prefix(32)).components(separatedBy: CharacterSet(charactersIn: "/:").union(.controlCharacters)).joined(separator: "-")
+            let rows = try readSheet(sheetURL, sharedStrings: sharedStrings)
+            results.append(try emit(rows, idx, sheets.count > 1 ? "-\(idx+1)-\(safe)" : ""))
+        }
+        guard !results.isEmpty else { throw OtherformError("That worksheet does not exist. Choose All sheets.") }
+        return results
+    }
+
+    private static func readSheet(_ sheetURL: URL, sharedStrings: [String]) throws -> [[String]] {
         guard let sheetData = try? Data(contentsOf: sheetURL) else {
             throw OtherformError("Could not locate worksheet data inside XLSX file.")
         }
@@ -500,6 +555,7 @@ enum DataEngine {
                     } else {
                         value = buffer
                     }
+                    guard cellCol < 16384 else { parser.abortParsing(); return }
                     currentRow[cellCol] = value
                     if cellCol > maxCol { maxCol = cellCol }
                 } else if name == "row" {
@@ -577,7 +633,7 @@ enum DataEngine {
             sheetXML += "<row r=\"\(rNum)\">"
             for (cIdx, cell) in row.enumerated() {
                 let ref = "\(columnLetters(for: cIdx))\(rNum)"
-                if let num = Double(cell), !cell.isEmpty, !cell.hasPrefix("0") || cell == "0" || cell.hasPrefix("0."), !num.isNaN, !num.isInfinite {
+                if cell.filter({ $0.isNumber }).count <= 15, let num = Double(cell), !cell.isEmpty, !cell.hasPrefix("0") || cell == "0" || cell.hasPrefix("0."), !num.isNaN, !num.isInfinite {
                     sheetXML += "<c r=\"\(ref)\"><v>\(cell)</v></c>"
                 } else {
                     sheetXML += "<c r=\"\(ref)\" t=\"inlineStr\"><is><t xml:space=\"preserve\">\(xmlEscape(cell))</t></is></c>"

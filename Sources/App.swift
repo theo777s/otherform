@@ -133,7 +133,7 @@ enum CLI {
           --out-dir DIR      Output directory (default: beside each input file)
           --quality 1…100    Compression quality for images/video (default: 85)
           --max-size PX      Maximum width/height in pixels
-          --target-mb N      Fit video or lossy image under N megabytes
+          --target-mb N      Fit supported video or image under N megabytes
           --dpi 36…600       PDF rasterization resolution (default: 144)
           --pages A-B        PDF page range (e.g. 1-3 or 2)
           --first-frame      Use only the first frame of animated/multipage images
@@ -344,7 +344,7 @@ enum CLI {
 
         let queue = OperationQueue()
         queue.qualityOfService = .userInitiated
-        queue.maxConcurrentOperationCount = paths.count > 1 ? min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2)) : 1
+        queue.maxConcurrentOperationCount = Engine.parallelism(paths.map { URL(fileURLWithPath: $0) })
 
         let group = DispatchGroup()
         for path in paths {

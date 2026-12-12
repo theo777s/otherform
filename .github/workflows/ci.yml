@@ -17,8 +17,5 @@ jobs:
       - name: Build app
         run: ./build.sh
 
-      - name: Bundle media tools
-        run: python3 scripts/bundle_tools.py
-
       - name: Run integration tests
         run: ./test.sh

@@ -6,6 +6,28 @@ import CoreText
 import Vision
 
 enum DocumentEngine {
+    static func estimatedBytes(_ url: URL, target: String, options: Options) -> Int64? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let longest = max(width, height)
+        let desired = options.maxDimension > 0 ? min(options.maxDimension, longest) : longest
+        var sample = options
+        sample.maxDimension = min(desired, 720)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let image = try decodeImageIO(url, options: sample)
+            let out = dir.appendingPathComponent("sample." + target)
+            try saveImage(image, to: out, target: target, options: sample, workspace: dir)
+            let ratio = Double(desired) / Double(max(image.width, image.height))
+            let value = Double(try out.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) * ratio * ratio
+            return Int64(exactly: value.rounded())
+        } catch { return nil }
+    }
+
     // MARK: - Image decoding & SVG rasterization
 
     static func decodeImage(_ input: URL, options: Options, workspace: URL, cancellation: Cancellation) throws -> CGImage {
@@ -101,7 +123,7 @@ enum DocumentEngine {
             let intermediate = workspace.appendingPathComponent("webp-src-\(UUID().uuidString).png")
             defer { try? FileManager.default.removeItem(at: intermediate) }
             try saveImageIO(image, to: intermediate, target: "png", options: options)
-            try Engine.run(cwebp, ["-quiet", "-q", String(options.quality), intermediate.path, "-o", url.path], workspace: workspace, cancellation: cancellation)
+            try Engine.run(cwebp, (options.losslessWebP ? ["-lossless"] : []) + ["-quiet", "-q", String(options.quality), intermediate.path, "-o", url.path], workspace: workspace, cancellation: cancellation)
             return
         }
         if target == "avif", !Engine.writableImages.contains("avif"), let ffmpeg = Engine.tool("ffmpeg"), let workspace {
@@ -205,36 +227,60 @@ enum DocumentEngine {
         }
         try saveImage(decoded, to: output, target: target, options: options, workspace: workspace, cancellation: cancellation)
 
-        // Target file size cap ("Fit under N MB") for lossy image formats
-        let lossyTargets = ["jpg", "webp", "heic", "avif"]
-        if options.targetSizeMB > 0, lossyTargets.contains(target) {
-            let maxBytes = options.targetSizeMB * 1_000_000
-            let currentSize = (try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            if currentSize > maxBytes {
-                let qualitySteps = [72, 56, 40, 26, 16].filter { $0 < options.quality }
-                for q in qualitySteps {
-                    try cancellation.check()
-                    var attempt = options
-                    attempt.quality = q
-                    try? FileManager.default.removeItem(at: output)
-                    try saveImage(decoded, to: output, target: target, options: attempt, workspace: workspace, cancellation: cancellation)
-                    let size = (try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                    if size <= maxBytes { return }
-                }
-                // If still over cap, gently scale dimensions down
-                let baseMax = max(decoded.width, decoded.height)
-                for scale in [0.75, 0.55, 0.4] {
-                    try cancellation.check()
-                    var attempt = options
-                    attempt.quality = 32
-                    attempt.maxDimension = max(320, Int(Double(baseMax) * scale))
-                    let smaller = try decodeImage(input, options: attempt, workspace: workspace, cancellation: cancellation)
-                    try? FileManager.default.removeItem(at: output)
-                    try saveImage(smaller, to: output, target: target, options: attempt, workspace: workspace, cancellation: cancellation)
-                    let size = (try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                    if size <= maxBytes { return }
-                }
+        let limit = options.byteLimit
+        guard limit > 0 else { return }
+        func fits(_ file: URL) throws -> Bool {
+            guard let bytes = try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int else { return false }
+            // Each retry replaces the file. URL resource values may still describe an earlier attempt.
+            return bytes <= limit
+        }
+        if try fits(output) { return }
+        let trial = workspace.appendingPathComponent("trial." + target)
+        let original = max(decoded.width, decoded.height)
+        if target == "png" {
+            guard options.allowResize else {
+                throw OtherformError("PNG exceeds the limit. Allow smaller dimensions or increase the limit.")
             }
+            // Find the largest size that fits without flattening the alpha channel.
+            var low = 1, high = original - 1
+            while low <= high {
+                try cancellation.check()
+                let edge = low + (high - low) / 2
+                var attempt = options
+                attempt.maxDimension = edge
+                let smaller = try decodeImage(input, options: attempt, workspace: workspace, cancellation: cancellation)
+                try? FileManager.default.removeItem(at: trial)
+                try saveImageIO(smaller, to: trial, target: target, options: attempt)
+                if try fits(trial) {
+                    try FileManager.default.removeItem(at: output)
+                    try FileManager.default.moveItem(at: trial, to: output)
+                    low = edge + 1
+                } else { high = edge - 1 }
+            }
+            return
+        }
+        for scale in options.allowResize ? [1.0, 0.8, 0.6, 0.4, 0.25, 0.125] : [1.0] {
+            try cancellation.check()
+            var attempt = options
+            attempt.maxDimension = max(1, Int(Double(original) * scale))
+            let image = scale == 1 ? decoded : try decodeImage(input, options: attempt, workspace: workspace, cancellation: cancellation)
+            var low = options.losslessWebP ? options.quality : min(18, options.quality)
+            var high = options.quality
+            var found = false
+            while low <= high {
+                try cancellation.check()
+                let q = found ? (low + high) / 2 : low
+                attempt.quality = q
+                try? FileManager.default.removeItem(at: trial)
+                try saveImage(image, to: trial, target: target, options: attempt, workspace: workspace, cancellation: cancellation)
+                if try fits(trial) {
+                    try FileManager.default.removeItem(at: output)
+                    try FileManager.default.moveItem(at: trial, to: output)
+                    found = true
+                    low = q + 1
+                } else { high = q - 1 }
+            }
+            if found { return }
         }
     }
 
@@ -403,6 +449,9 @@ enum DocumentEngine {
         let pageW = rotated ? box.height : box.width
         let pageH = rotated ? box.width : box.height
         let scale = Double(dpi) / 72.0
+        guard pageW.isFinite, pageH.isFinite, pageW > 0, pageH > 0, pageW * scale <= 32768, pageH * scale <= 32768 else {
+            throw OtherformError("Invalid or oversized PDF page. Choose a lower resolution.")
+        }
         let width = Int(ceil(pageW * scale))
         let height = Int(ceil(pageH * scale))
         guard width > 0, height > 0, width <= 32768, height <= 32768, Double(width) * Double(height) <= 100_000_000 else {

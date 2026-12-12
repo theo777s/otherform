@@ -113,7 +113,7 @@ struct OtherformView: View {
     }
 
     private var hasOptions: Bool {
-        model.items.contains { item in
+        model.hasWorkbook || model.activeFiles.contains { item in
             item.family == .image
                 || item.family == .video
                 || item.family == .audio
@@ -165,7 +165,7 @@ struct OtherformView: View {
                 fileCanvas
                     .padding(.horizontal, 14)
 
-                if let status = model.updatingStatus ?? model.toolInstallStatus {
+                if let status = model.updatingStatus {
                     statusBanner(status)
                         .padding(.horizontal, 14)
                         .padding(.top, 8)
@@ -237,12 +237,7 @@ struct OtherformView: View {
             Button(model.finderExtensionEnabled ? "Disable Finder Right-Click" : "Enable Finder Right-Click") {
                 model.toggleFinderExtension()
             }
-            if let status = model.toolStatus {
-                Button(status.allReady ? "Update Media Tools (FFmpeg & WebP)…" : "Install Media Tools (FFmpeg & WebP)…") {
-                    model.installOrUpdateTools(updateExisting: status.allReady)
-                }
-                .disabled(model.busy || model.toolInstallStatus != nil)
-            }
+            Toggle("Completion Sound", isOn: $model.completionSound)
             Button("Check for App Updates…") { model.checkForUpdates(interactive: true) }
                 .disabled(model.busy || model.updatingStatus != nil)
         } label: {
@@ -288,31 +283,39 @@ struct OtherformView: View {
                 .help("Choose files (⌘O) or paste from clipboard (⌘V)")
                 .transition(.opacity.combined(with: .scale(scale: 0.98)))
             } else {
-                ScrollView {
-                    LazyVGrid(columns: fileColumns, spacing: 10) {
-                        ForEach(model.items) { item in
-                            FileTile(
-                                item: item,
-                                selected: model.selectedID == item.id,
-                                busy: model.busy,
-                                onSelect: { model.selectedID = item.id },
-                                onQuickLook: { model.toggleQuickLook(for: item.id) },
-                                onReveal: { model.revealOutputs(for: item.id) },
-                                onVerify: { model.verifyOutputExistence(for: item.id) }
-                            ) {
-                                withAnimation(morphAnimation) { model.removeItem(item.id) }
+                ScrollViewReader { reader in
+                    ScrollView {
+                        LazyVGrid(columns: fileColumns, spacing: 10) {
+                            ForEach(model.items) { item in
+                                FileTile(
+                                    item: item,
+                                    model: model,
+                                    selected: model.selectedID == item.id,
+                                    busy: model.busy,
+                                    onSelect: { model.selectedID = item.id },
+                                    onQuickLook: { model.toggleQuickLook(for: item.id) },
+                                    onReveal: { model.revealOutputs(for: item.id) },
+                                    onVerify: { model.verifyOutputExistence(for: item.id) },
+                                    retry: { model.start(only: model.target == Model.mergePDFTargetID ? nil : item.id) }
+                                ) {
+                                    withAnimation(morphAnimation) { model.removeItem(item.id) }
+                                }
+                                .id(item.id)
+                                .transition(.asymmetric(
+                                    insertion: .opacity.combined(with: .scale(scale: 0.92)),
+                                    removal: .opacity.combined(with: .scale(scale: 0.9))
+                                ))
                             }
-                            .transition(.asymmetric(
-                                insertion: .opacity.combined(with: .scale(scale: 0.92)),
-                                removal: .opacity.combined(with: .scale(scale: 0.9))
-                            ))
-                        }
 
-                        if !model.busy {
-                            AddMoreTile { model.chooseFiles() }
+                            if !model.busy {
+                                AddMoreTile { model.chooseFiles() }
+                            }
                         }
+                        .padding(12)
                     }
-                    .padding(12)
+                    .onChange(of: model.selectedID) { _, id in
+                        if let id { reader.scrollTo(id) }
+                    }
                 }
                 .transition(.opacity)
             }
@@ -368,6 +371,9 @@ struct OtherformView: View {
                     if model.outputDirectory == nil { Label("Same Folder", systemImage: "checkmark") }
                     else { Text("Same Folder") }
                 }
+                Button("Desktop") { model.outputDirectory = URL.desktopDirectory }
+                Button("Downloads") { model.outputDirectory = URL.downloadsDirectory }
+                Divider()
                 Button("Choose Folder…") { model.chooseOutput() }
             } label: {
                 HStack(spacing: 6) {
@@ -415,7 +421,7 @@ struct OtherformView: View {
         } label: {
             TablerIcon(glyph: .adjustmentsHorizontal, size: 15, strokeWidth: 1.85)
         }
-        .buttonStyle(TactileGlassButtonStyle(iconOnly: true, selected: showingOptions || model.stripMetadata || model.targetSizeMB > 0))
+        .buttonStyle(TactileGlassButtonStyle(iconOnly: true, selected: showingOptions || model.stripMetadata || model.limitKB > 0))
         .accessibilityLabel("Conversion options")
         .help("Conversion options")
         .disabled(model.busy)
@@ -453,6 +459,7 @@ struct OtherformView: View {
             }
         } else {
             let labelText: String = {
+                if model.pending == 0 { return "Convert Again" }
                 if model.target == Model.mergePDFTargetID { return "Merge" }
                 return model.pending > 1 ? "Convert \(model.pending)" : "Convert"
             }()
@@ -461,11 +468,12 @@ struct OtherformView: View {
             } label: {
                 Text(labelText)
                     .monospacedDigit()
-                    .frame(width: 94)
+                    .lineLimit(1)
+                    .frame(width: model.pending == 0 ? 110 : 94)
             }
             .buttonStyle(TactileGlassButtonStyle(prominent: true))
             .keyboardShortcut(.defaultAction)
-            .disabled(model.pending == 0 || model.target.isEmpty)
+            .disabled(model.invalidOptions || model.target.isEmpty || model.updatingStatus != nil)
 
             if #available(macOS 26, *) {
                 convertBtn.glassEffectID("primary-action", in: glassNS)
@@ -510,12 +518,12 @@ struct OtherformView: View {
             HStack(spacing: 8) {
                 TablerIcon(glyph: .tool, size: 14, strokeWidth: 1.9)
                     .foregroundStyle(Color.accentColor)
-                Text("Install \(tools.missingNames.joined(separator: " & ")) for video, audio & WebP")
+                Text("Missing \(tools.missingNames.joined(separator: " & ")). Reinstall Otherform.")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Button("Install") { model.installOrUpdateTools(updateExisting: false) }
+                Button("Recheck") { model.refreshToolStatus() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 Button {
@@ -541,7 +549,8 @@ struct OtherformView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Button("Update") { model.installAvailableUpdate() }
+                Button(Updater.trustedKey == nil ? "View Release" : "Update") { model.installAvailableUpdate() }
+                    .disabled(model.busy)
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 Button {
@@ -655,13 +664,13 @@ private struct ChipPressStyle: ButtonStyle {
 struct OptionsView: View {
     @ObservedObject var model: Model
 
-    private var hasImage: Bool { model.items.contains { $0.family == .image } }
-    private var hasVideo: Bool { model.items.contains { $0.family == .video } }
-    private var hasAudio: Bool { model.items.contains { $0.family == .audio } }
+    private var hasImage: Bool { model.activeFiles.contains { $0.family == .image } }
+    private var hasVideo: Bool { model.activeFiles.contains { $0.family == .video } }
+    private var hasAudio: Bool { model.activeFiles.contains { $0.family == .audio } }
     private var targetFamily: Family? { Engine.formats.first(where: { $0.id == model.target })?.family }
     private var outputVideo: Bool { targetFamily == .video }
     private var outputImage: Bool { targetFamily == .image || model.target == "pdf" }
-    private var hasPDF: Bool { model.items.contains { $0.family == .pdf } && model.target != "txt" && model.target != Model.mergePDFTargetID }
+    private var hasPDF: Bool { model.activeFiles.contains { $0.family == .pdf } && model.target != "txt" && model.target != Model.mergePDFTargetID }
 
     private var showQuality: Bool {
         (hasImage && ["jpg", "webp", "avif", "heic", "jp2"].contains(model.target))
@@ -669,22 +678,125 @@ struct OptionsView: View {
             || (hasAudio && ["jpg", "webp", "heic"].contains(model.target))
     }
 
-    private var showTargetSize: Bool {
-        (hasVideo && outputVideo && model.target != "prores")
-            || (hasImage && ["jpg", "webp", "avif", "heic"].contains(model.target))
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var sheets: [String] = []
+    @ViewState private var estimate: String?
+    private var estimateKey: String {
+        "\(model.activeFiles.first?.id.uuidString ?? "")-\(model.target)-\(model.quality)-\(model.maxDimension)-\(model.limitKB)-\(model.losslessWebP)"
+    }
+
+    private var compression: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("Fit under")
+                Spacer()
+                TextField("Auto", text: $model.limitText)
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 68)
+                    .accessibilityLabel("Maximum file size, blank for automatic")
+                Picker("Unit", selection: $model.limitUnit) {
+                    Text("KB").tag(1)
+                    Text("MB").tag(1000)
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 86)
+            }
+            if model.limitText.isEmpty {
+                HStack(spacing: 12) {
+                    Spacer()
+                    ForEach([8,25,50], id: \.self) { n in
+                        Button("\(n) MB") { model.limitUnit = 1000; model.limitText = String(n) }
+                            .buttonStyle(.link).font(.caption)
+                    }
+                }
+            }
+            if model.limitKB < 0 {
+                Text("Enter at least 1 KB or clear the field.").foregroundStyle(.red).font(.caption)
+            } else if model.limitKB > 0 {
+                Toggle("Allow smaller dimensions", isOn: $model.allowResize)
+                    .controlSize(.small)
+                if model.target == "png" {
+                    Text(model.allowResize ? "PNG keeps transparency and only shrinks if needed." : "PNG is lossless. Allow smaller dimensions if the file exceeds the limit.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if model.target == "webp" {
+                Toggle("Lossless WebP", isOn: $model.losslessWebP).controlSize(.small)
+            }
+            if let first = model.activeFiles.first, model.activeFiles.count == 1 {
+                Divider()
+                HStack {
+                    Text("Original  " + first.fileSizeText)
+                    Spacer()
+                    Text(estimate ?? (model.limitKB > 0 ? "Limit: " + model.limitText + (model.limitUnit == 1 ? " KB" : " MB") : ""))
+                        .contentTransition(reduceMotion ? .identity : .numericText())
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: estimate)
+                }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+        }
+        .task(id: estimateKey) {
+            estimate = nil
+            guard model.activeFiles.count == 1, let first = model.activeFiles.first else { return }
+            if first.family == .video && model.limitKB > 0 {
+                let bytes = Int64(model.limitKB) * 920
+                estimate = "Budget  " + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+                return
+            }
+            guard first.family == .image,
+                  ["png","jpg","heic","avif","webp"].contains(model.target), model.limitKB >= 0 else { return }
+            let url = first.url, format = model.target
+            var settings = Options()
+            settings.quality = Int(model.quality)
+            settings.maxDimension = model.maxDimension
+            settings.losslessWebP = model.losslessWebP
+            let snapshot = settings
+            do { try await Task.sleep(for: .milliseconds(240)) } catch { return }
+            let bytes = await Task.detached(priority: .utility) {
+                DocumentEngine.estimatedBytes(url, target: format, options: snapshot)
+            }.value
+            if !Task.isCancelled, let bytes {
+                estimate = "≈ " + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) + (model.limitKB > 0 ? " before limit" : "")
+            }
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Options")
+            Text(model.hasWorkbook ? "Export" : "Options")
                 .font(.system(size: 14, weight: .semibold))
 
-            if showQuality {
+            if model.hasWorkbook {
+                HStack {
+                    Text("Worksheet")
+                    Spacer()
+                    if !sheets.isEmpty {
+                        Picker("Worksheet", selection: $model.sheetNumber) {
+                            Text("All sheets").tag("")
+                            ForEach(sheets.indices, id: \.self) { index in
+                                Text(sheets[index]).tag(String(index + 1))
+                            }
+                        }.labelsHidden().frame(width: 150)
+                    } else {
+                        TextField("All sheets", text: $model.sheetNumber)
+                            .textFieldStyle(.roundedBorder).frame(width: 104)
+                            .accessibilityLabel("Sheet number, blank for all sheets")
+                    }
+                }
+                .task(id: model.activeFiles.first?.id) {
+                    sheets = []
+                    guard model.activeFiles.count == 1, let url = model.activeFiles.first?.url else { return }
+                    let names = await Task.detached(priority: .utility) { DataEngine.sheetNames(url) }.value
+                    if !Task.isCancelled { sheets = names }
+                }
+                Text(sheets.isEmpty ? "Enter a sheet number or export all sheets." : "Each sheet is saved as a separate file.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if showQuality && !(model.target == "webp" && model.losslessWebP) && !(hasVideo && model.limitKB > 0) {
                 VStack(spacing: 6) {
                     HStack {
-                        Text("Quality")
+                        Text(model.limitKB > 0 ? "Max quality" : "Quality")
                         Spacer()
                         Text("\(Int(model.quality))%")
+                            .contentTransition(reduceMotion ? .identity : .numericText())
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
@@ -693,21 +805,7 @@ struct OptionsView: View {
                 }
             }
 
-            if showTargetSize {
-                HStack {
-                    Text("Fit under")
-                    Spacer()
-                    Picker("Target size", selection: $model.targetSizeMB) {
-                        Text("Auto").tag(0)
-                        Text("8 MB").tag(8)
-                        Text("25 MB").tag(25)
-                        Text("50 MB").tag(50)
-                    }
-                    .labelsHidden()
-                    .frame(width: 136)
-                }
-                .help("Automatically adjust bitrate or compression to fit under a target file size")
-            }
+            if model.canLimit { compression }
 
             if hasImage || (hasVideo && (outputVideo || targetFamily == .image)) || (hasAudio && outputImage) {
                 HStack {
@@ -725,8 +823,10 @@ struct OptionsView: View {
                 }
             }
 
-            Toggle("Strip metadata (EXIF & GPS)", isOn: $model.stripMetadata)
-                .help("Remove camera EXIF, GPS location, and container tags from output files")
+            if hasImage || hasVideo || hasAudio || hasPDF {
+                Toggle("Strip metadata (EXIF & GPS)", isOn: $model.stripMetadata)
+                    .help("Remove camera EXIF, GPS location, and container tags from output files")
+            }
 
             if hasImage {
                 Toggle("First frame only", isOn: $model.firstFrame)
@@ -773,7 +873,7 @@ struct OptionsView: View {
         }
         .font(.system(size: 13))
         .padding(18)
-        .frame(width: 296)
+        .frame(width: 312)
         .disabled(model.busy)
     }
 
