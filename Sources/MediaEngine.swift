@@ -14,11 +14,30 @@ struct MediaProbe {
 }
 
 enum MediaEngine {
-    // MARK: - ffprobe inspection
+    // MARK: - ffprobe inspection (cached by path + size + mtime to avoid duplicate probes)
+
+    private static let probeLock = NSLock()
+    private static var probeCache: [String: MediaProbe] = [:]
+
+    private static func probeCacheKey(for url: URL) -> String? {
+        let std = url.standardizedFileURL
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: std.path),
+              let size = attrs[.size] as? NSNumber,
+              let mtime = attrs[.modificationDate] as? Date else { return nil }
+        return "\(std.path)|\(size.int64Value)|\(mtime.timeIntervalSinceReferenceDate)"
+    }
 
     static func probe(_ input: URL, workspace: URL, cancellation: Cancellation) -> MediaProbe {
         guard let ffprobe = Engine.tool("ffprobe") else { return MediaProbe() }
-        let outURL = workspace.appendingPathComponent("probe.json")
+        let cacheKey = probeCacheKey(for: input)
+        if let cacheKey {
+            probeLock.lock()
+            let cached = probeCache[cacheKey]
+            probeLock.unlock()
+            if let cached { return cached }
+        }
+        let outURL = workspace.appendingPathComponent("probe-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: outURL) }
         do {
             try Engine.run(
                 ffprobe,
@@ -64,6 +83,12 @@ enum MediaEngine {
                     if type == "audio" && result.audioCodec == nil { result.audioCodec = codec }
                 }
             }
+            if let cacheKey {
+                probeLock.lock()
+                if probeCache.count >= 64 { probeCache.removeAll(keepingCapacity: true) }
+                probeCache[cacheKey] = result
+                probeLock.unlock()
+            }
             return result
         } catch {
             return MediaProbe()
@@ -95,7 +120,7 @@ enum MediaEngine {
             throw OtherformError("FFmpeg is not available.")
         }
 
-        let targetFamily = Engine.formats.first(where: { $0.id == target })?.family
+        let targetFamily = Engine.formatByID[target]?.family
         let outExt = outputExtension(for: target)
         let out = workspace.appendingPathComponent("converted." + outExt)
 

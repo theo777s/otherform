@@ -1,3 +1,4 @@
+#if !MOTION_PREVIEW
 import Cocoa
 import FinderSync
 
@@ -102,3 +103,4 @@ func runExtension(_ argc: Int32, _ argv: UnsafeMutablePointer<UnsafeMutablePoint
         exit(runExtension(CommandLine.argc, CommandLine.unsafeArgv))
     }
 }
+#endif

@@ -11,10 +11,14 @@ final class OtherformWindow: NSWindow, QLPreviewPanelDataSource, QLPreviewPanelD
         if let model, !(firstResponder is NSTextView), !model.items.isEmpty,
            event.modifierFlags.intersection([.command,.control,.option]).isEmpty {
             let current = model.items.firstIndex { $0.id == model.selectedID } ?? 0
-            if let delta = [123: -1, 124: 1, 125: 4, 126: -4][Int(event.keyCode)] {
+            let step = model.viewMode == .list ? 1 : 4
+            if let delta = [123: -1, 124: 1, 125: step, 126: -step][Int(event.keyCode)] {
                 let next = min(model.items.count-1, max(0, current + delta))
                 if event.modifierFlags.contains(.shift) {
-                    model.reorder(model.items[current].id, to: model.items[next].id)
+                    let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                    withAnimation(reduced ? nil : .spring(duration: 0.26, bounce: 0.0)) {
+                        model.reorder(model.items[current].id, to: model.items[next].id)
+                    }
                 } else { model.selectedID = model.items[next].id }
                 return
             }
@@ -127,7 +131,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         win.backgroundColor = .clear
         win.isMovableByWindowBackground = true
         win.standardWindowButton(.zoomButton)?.isEnabled = false
-        win.contentView = NSHostingView(rootView: OtherformView(model: model))
+        let host = NSHostingView(rootView: OtherformView(model: model))
+        // The model sizes the window from the measured canvas; don't let SwiftUI's ideal size pin a minimum.
+        host.sizingOptions = []
+        win.contentView = host
 
         window = win
         model.window = win
@@ -187,6 +194,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pasteItem.target = self
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
 
+        let viewItem = NSMenuItem(); menu.addItem(viewItem)
+        let viewMenu = NSMenu(title: "View"); viewItem.submenu = viewMenu
+        viewMenu.addItem(withTitle: "as Icons", action: #selector(showIcons), keyEquivalent: "1").target = self
+        viewMenu.addItem(withTitle: "as List", action: #selector(showList), keyEquivalent: "2").target = self
+
         let windowItem = NSMenuItem(); menu.addItem(windowItem)
         let windowMenu = NSMenu(title: "Window"); windowItem.submenu = windowMenu
         windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
@@ -196,6 +208,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.windowsMenu = windowMenu
 
         NSApp.mainMenu = menu
+    }
+
+    @objc private func showIcons() { model.viewMode = .icons }
+    @objc private func showList() { model.viewMode = .list }
+
+    @objc func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(showIcons) { item.state = model.viewMode == .icons ? .on : .off }
+        if item.action == #selector(showList) { item.state = model.viewMode == .list ? .on : .off }
+        return true
     }
 
     // MARK: - Headless Finder Conversion (Windowless + Auto-Quit)

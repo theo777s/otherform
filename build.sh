@@ -7,6 +7,15 @@ APP="$ROOT/dist/Otherform.app"
 "$ROOT/scripts/build_icon.sh"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/tools" "$APP/Contents/PlugIns/OtherformFinder.appex/Contents/MacOS"
 python3 "$ROOT/scripts/package.py"
+resources="$APP/Contents/Resources"
+rm -f "$resources/default.metallib" "$resources/Ripple.metal"
+if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+  xcrun -sdk macosx metal -O -mmacosx-version-min=14.0 -c "$ROOT/Sources/Ripple.metal" -o "$TMPDIR/Ripple.air"
+  xcrun -sdk macosx metallib "$TMPDIR/Ripple.air" -o "$resources/default.metallib"
+else
+  # LogoPulse and FormatFlow compile the bundled source on machines without a prebuilt library.
+  cp "$ROOT/Sources/Ripple.metal" "$resources/"
+fi
 ENGINE_SRCS=(
   "$ROOT/Sources/Engine.swift"
   "$ROOT/Sources/DataEngine.swift"
@@ -20,6 +29,7 @@ APP_SRCS=(
   "$ROOT/Sources/TablerIcon.swift"
   "$ROOT/Sources/AppState.swift"
   "$ROOT/Sources/FileTileView.swift"
+  "$ROOT/Sources/LogoPulse.swift"
   "$ROOT/Sources/MainView.swift"
   "$ROOT/Sources/WindowController.swift"
   "$ROOT/Sources/App.swift"

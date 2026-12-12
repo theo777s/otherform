@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import ImageIO
+import QuartzCore
 import UniformTypeIdentifiers
 import Darwin
 
@@ -163,6 +164,8 @@ enum Engine {
         Format(id: "vtt", name: "WebVTT subtitles", family: .subtitle)
     ]
 
+    static let formatByID: [String: Format] = Dictionary(uniqueKeysWithValues: formats.map { ($0.id, $0) })
+
     static let writableImages: Set<String> = {
         let types = Set(CGImageDestinationCopyTypeIdentifiers() as! [String])
         guard let ctx = CGContext(
@@ -292,11 +295,23 @@ enum Engine {
     }
 
     static func commonTargets(_ urls: [URL]) -> [Format] {
-        guard let first = urls.first else {
+        guard !urls.isEmpty else {
             return formats.filter { !["ods", "pptx", "odp"].contains($0.id) }
         }
-        return targets(first).filter { target in
-            urls.dropFirst().allSatisfy { targets($0).contains(target) }
+        var seenExts = Set<String>()
+        var uniqueByExt: [URL] = []
+        uniqueByExt.reserveCapacity(min(urls.count, 8))
+        for url in urls {
+            let ext = url.pathExtension.lowercased()
+            if seenExts.insert(ext).inserted {
+                uniqueByExt.append(url)
+            }
+        }
+        let firstTargets = targets(uniqueByExt[0])
+        if uniqueByExt.count == 1 { return firstTargets }
+        let otherSets = uniqueByExt.dropFirst().map { Set(targets($0).map(\.id)) }
+        return firstTargets.filter { target in
+            otherSets.allSatisfy { $0.contains(target.id) }
         }
     }
 
@@ -390,6 +405,8 @@ enum Engine {
         p.environment = env
 
         var lineBuffer = ""
+        var lastEmitTime: Double = 0
+        var lastFrac: Double = 0
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             if data.isEmpty {
@@ -404,8 +421,14 @@ enum Engine {
                 if line.hasPrefix("out_time_us="),
                    let us = Double(line.dropFirst("out_time_us=".count)), us >= 0 {
                     let frac = min(0.98, max(0.02, (us / 1_000_000.0) / duration))
-                    progress(frac)
+                    let now = CACurrentMediaTime()
+                    if frac - lastFrac >= 0.005 && (now - lastEmitTime) >= 0.025 {
+                        lastFrac = frac
+                        lastEmitTime = now
+                        progress(frac)
+                    }
                 } else if line == "progress=end" {
+                    lastFrac = 0.99
                     progress(0.99)
                 }
             }
@@ -500,7 +523,7 @@ enum Engine {
         }
         if target == "pdf" {
             guard let pdf = CGPDFDocument(url as CFURL), pdf.numberOfPages > 0, pdf.page(at: 1) != nil else { throw error }
-        } else if formats.first(where: { $0.id == target })?.family == .image {
+        } else if formatByID[target]?.family == .image {
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                   CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 64] as CFDictionary) != nil else { throw error }
             if options.stripMetadata, let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] {
@@ -511,7 +534,7 @@ enum Engine {
                     throw OtherformError("Personal metadata remains. Try another image format.")
                 }
             }
-        } else if let kind = formats.first(where: { $0.id == target })?.family, kind == .video || kind == .audio {
+        } else if let kind = formatByID[target]?.family, kind == .video || kind == .audio {
             let probe = MediaEngine.probe(url, workspace: workspace, cancellation: cancellation)
             guard kind == .video ? probe.videoCodec != nil : probe.audioCodec != nil else { throw error }
             if options.stripMetadata && probe.personalTags { throw OtherformError("Personal metadata remains. Try another media format.") }
@@ -529,13 +552,14 @@ enum Engine {
     // MARK: - Top-level Convert Dispatcher
 
     static func convert(
-        _ input: URL,
+        _ rawInput: URL,
         to target: String,
         options: Options = Options(),
         cancellation: Cancellation = Cancellation(),
         progress: @escaping (Double) -> Void = { _ in }
     ) throws -> [URL] {
         try cancellation.check()
+        let input = rawInput.standardizedFileURL
         let fm = FileManager.default
         guard fm.isReadableFile(atPath: input.path),
               !(try input.resourceValues(forKeys: [.isDirectoryKey]).isDirectory ?? false) else {
@@ -556,7 +580,7 @@ enum Engine {
             throw OtherformError("Quality must be 1–100, DPI 36–600 and maximum size 0–32768.")
         }
 
-        let directory = options.outputDirectory ?? input.deletingLastPathComponent()
+        let directory = (options.outputDirectory ?? input.deletingLastPathComponent()).standardizedFileURL
         let activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "Converting files")
         defer { ProcessInfo.processInfo.endActivity(activity) }
         try prepare(directory, files: [input])
@@ -630,17 +654,18 @@ enum Engine {
     // MARK: - Multi-File Merge to Single PDF
 
     static func mergeToPDF(
-        _ inputs: [URL],
+        _ rawInputs: [URL],
         options: Options = Options(),
         cancellation: Cancellation = Cancellation(),
         progress: @escaping (Double) -> Void = { _ in }
     ) throws -> URL {
         try cancellation.check()
+        let inputs = rawInputs.map(\.standardizedFileURL)
         guard inputs.count >= 2 else {
             throw OtherformError("Select at least two images or PDFs to merge.")
         }
         let fm = FileManager.default
-        let directory = options.outputDirectory ?? inputs[0].deletingLastPathComponent()
+        let directory = (options.outputDirectory ?? inputs[0].deletingLastPathComponent()).standardizedFileURL
         let activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "Converting files")
         defer { ProcessInfo.processInfo.endActivity(activity) }
         try prepare(directory, files: inputs)

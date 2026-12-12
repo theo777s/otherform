@@ -25,7 +25,7 @@ enum Updater {
     static let latestAPI = URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!
 
     static var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.3.0"
     }
 
     static func compareVersions(_ a: String, _ b: String) -> Int {

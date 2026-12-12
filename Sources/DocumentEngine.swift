@@ -582,9 +582,8 @@ enum DocumentEngine {
             .replacingOccurrences(of: ">", with: "&gt;")
     }
 
-    private static func inlineMarkdown(_ line: String) -> String {
-        var s = escapeHTML(line)
-        let patterns: [(String, String)] = [
+    private static let inlineRules: [(NSRegularExpression, String)] = {
+        let specs: [(String, String)] = [
             ("`([^`]+)`", "<code>$1</code>"),
             ("\\*\\*([^*]+)\\*\\*", "<strong>$1</strong>"),
             ("__([^_]+)__", "<strong>$1</strong>"),
@@ -592,11 +591,16 @@ enum DocumentEngine {
             ("_([^_]+)_", "<em>$1</em>"),
             ("\\[([^\\]]+)\\]\\(([^)]+)\\)", "<a href=\"$2\">$1</a>")
         ]
-        for (pattern, template) in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(s.startIndex..., in: s)
-                s = regex.stringByReplacingMatches(in: s, range: range, withTemplate: template)
-            }
+        return specs.compactMap { pattern, template in
+            (try? NSRegularExpression(pattern: pattern)).map { ($0, template) }
+        }
+    }()
+
+    private static func inlineMarkdown(_ line: String) -> String {
+        var s = escapeHTML(line)
+        for (regex, template) in inlineRules {
+            let range = NSRange(s.startIndex..., in: s)
+            s = regex.stringByReplacingMatches(in: s, range: range, withTemplate: template)
         }
         return s
     }

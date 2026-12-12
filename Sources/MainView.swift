@@ -1,19 +1,31 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
 
 // MARK: - Translucent Blurred Window Backdrop
 
 struct WindowBlurBackdrop: NSViewRepresentable {
+    var scheme: ColorScheme
+
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
-        view.material = .hudWindow
         view.blendingMode = .behindWindow
         view.state = .followsWindowActiveState
-        view.isEmphasized = true
+        apply(to: view)
         return view
     }
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        apply(to: nsView)
+    }
+
+    private func apply(to view: NSVisualEffectView) {
+        // `.hudWindow` forces AppKit's dark vibrancy even in Light Mode; use `.popover` in Light Mode
+        // so behind-window blur stays bright and AppKit/Liquid Glass controls keep crisp dark ink.
+        view.material = scheme == .dark ? .hudWindow : .popover
+        view.isEmphasized = scheme == .dark
+    }
 }
 
 // MARK: - Adaptive Liquid Glass Helpers
@@ -74,42 +86,47 @@ struct TactileGlassButtonStyle: ButtonStyle {
     var selected = false
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
 
     func makeBody(configuration: Configuration) -> some View {
+        let restingInk: Color = scheme == .dark ? Color.white.opacity(0.92) : Color.black.opacity(0.86)
         configuration.label
             .font(.system(size: 13, weight: prominent ? .semibold : .medium))
-            .foregroundStyle(prominent ? Color.white : selected ? Color.accentColor : Color.primary)
+            .foregroundStyle(prominent ? Color.white : selected ? QueueGeometry.selection : restingInk)
             .padding(.horizontal, iconOnly ? 0 : 14)
-            .frame(minWidth: iconOnly ? 32 : 0, minHeight: prominent ? 34 : 30)
+            .frame(minWidth: iconOnly ? 34 : 0, minHeight: 34)
             .modifier(GlassCapsuleModifier(
                 interactive: enabled,
                 tint: prominent
-                    ? (enabled ? Color.accentColor : Color.secondary.opacity(0.3))
+                    ? (enabled ? QueueGeometry.selection : Color.secondary.opacity(0.3))
                     : nil
             ))
             .contentShape(Capsule())
             .opacity(enabled ? 1.0 : 0.45)
             .scaleEffect(configuration.isPressed && enabled && !reduceMotion ? 0.96 : 1.0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 
 // MARK: - Main View (Zero-Header Canvas + File Icon Grid + Dynamic Format Grid)
 
 struct OtherformView: View {
-    @ObservedObject var model: Model
-    @ViewState<Bool> private var showingOptions = false
+    @Bindable var model: Model
+    @State private var showingOptions = false
+    @State private var gearHovered = false
+    @State private var folderHovered = false
     @Namespace private var glassNS
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var scheme
 
     private var morphAnimation: Animation {
-        reduceMotion ? .easeOut(duration: 0.15) : .spring(duration: 0.3, bounce: 0)
+        reduceMotion ? .linear(duration: 0) : .timingCurve(0.22, 0.85, 0.28, 1, duration: 0.24)
     }
 
     private var targetFamily: Family? {
-        Engine.formats.first(where: { $0.id == model.target })?.family
+        Engine.formatByID[model.target]?.family
     }
 
     private var hasOptions: Bool {
@@ -150,7 +167,7 @@ struct OtherformView: View {
             if reduceTransparency {
                 Color(nsColor: .windowBackgroundColor).ignoresSafeArea()
             } else {
-                WindowBlurBackdrop().ignoresSafeArea()
+                WindowBlurBackdrop(scheme: scheme).ignoresSafeArea()
             }
 
             VStack(spacing: 0) {
@@ -158,8 +175,8 @@ struct OtherformView: View {
                     Spacer()
                     overflowMenu
                 }
-                .padding(.top, 9)
-                .padding(.trailing, 9)
+                .padding(.top, 8)
+                .padding(.trailing, 14)
                 .padding(.bottom, 6)
 
                 fileCanvas
@@ -169,54 +186,58 @@ struct OtherformView: View {
                     statusBanner(status)
                         .padding(.horizontal, 14)
                         .padding(.top, 8)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
                 } else if let update = model.availableUpdate {
                     updateAvailableBanner(update)
                         .padding(.horizontal, 14)
                         .padding(.top, 8)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
                 } else if model.shouldShowToolBanner, let tools = model.toolStatus {
                     missingToolsBanner(tools)
                         .padding(.horizontal, 14)
                         .padding(.top, 8)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
                 } else if !model.message.isEmpty {
                     inlineNoticeBanner
                         .padding(.horizontal, 14)
                         .padding(.top, 8)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
                 }
 
                 if !model.items.isEmpty {
-                    VStack(spacing: 10) {
-                        if !model.choices.isEmpty {
-                            formatGrid
-                        }
-                        actionRow
-                    }
+                    actionRow
                     .padding(.horizontal, 14)
                     .padding(.top, 10)
-                    .padding(.bottom, 14)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .padding(.bottom, 12)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
                 } else {
-                    Spacer().frame(height: 14)
+                    Spacer().frame(height: 12)
                 }
             }
-            .ignoresSafeArea(edges: .top)
-            .animation(morphAnimation, value: model.items.isEmpty)
+            // Loaded: the content hugs files, honeycomb formats and actions, and the window matches it cleanly.
+            .fixedSize(horizontal: false, vertical: !model.items.isEmpty)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                model.contentDidLayout(height: height)
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
+            .animation(morphAnimation, value: model.items.count)
             .animation(morphAnimation, value: model.choices.map(\.id))
             .animation(morphAnimation, value: model.hasActiveBanner)
         }
+        .ignoresSafeArea(edges: .top)
         .frame(width: 560)
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: $model.dropActive, perform: model.acceptDrop)
         .onChange(of: model.hasActiveBanner) { _, _ in model.updateWindowSize(animated: true) }
-        .onChange(of: model.busy) { _, _ in model.updateWindowSize(animated: true) }
     }
 
     // MARK: - Minimal Top-Right Overflow Menu
 
     private var overflowMenu: some View {
         Menu {
+            // Finder's own wording; ⌘1 / ⌘2 live in the menu bar's View menu.
+            Toggle("as Icons", isOn: viewBinding(.icons))
+            Toggle("as List", isOn: viewBinding(.list))
+            Divider()
             Button("Add Files…") { model.chooseFiles() }
                 .disabled(model.busy)
             Button("Paste from Clipboard") { model.pasteFromClipboard() }
@@ -238,23 +259,39 @@ struct OtherformView: View {
                 model.toggleFinderExtension()
             }
             Toggle("Completion Sound", isOn: $model.completionSound)
+            #if MOTION_PREVIEW
+            Divider()
+            Picker("Reorder Style", selection: $model.reorderStyle) {
+                Text("Live tile").tag(Model.ReorderStyle.live)
+                Text("Native drag").tag(Model.ReorderStyle.system)
+            }
+            #endif
             Button("Check for App Updates…") { model.checkForUpdates(interactive: true) }
                 .disabled(model.busy || model.updatingStatus != nil)
         } label: {
-            TablerIcon(glyph: .settings, size: 16.5, strokeWidth: 1.75)
-                .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
+            TablerIcon(glyph: .settings, size: 16, strokeWidth: 1.75)
+                .foregroundStyle(gearHovered ? .primary : .secondary)
+                .frame(width: 26, height: 26)
+                .background {
+                    Circle().fill(Color.primary.opacity(gearHovered ? 0.08 : 0))
+                }
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .frame(width: 24, height: 24)
+        .frame(width: 26, height: 26)
+        .onHover { gearHovered = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: gearHovered)
         .accessibilityLabel("Settings and actions")
         .help("Settings and actions")
     }
 
-    // MARK: - File Icon Grid / Drop Canvas
+    private func viewBinding(_ mode: Model.ViewMode) -> Binding<Bool> {
+        Binding(get: { model.viewMode == mode }, set: { _ in
+            withAnimation(morphAnimation) { model.viewMode = mode }
+        })
+    }
 
-    private let fileColumns = [GridItem(.adaptive(minimum: 104, maximum: 126), spacing: 10)]
+    // MARK: - File Icon Grid / Drop Canvas
 
     private var fileCanvas: some View {
         ZStack {
@@ -262,7 +299,15 @@ struct OtherformView: View {
                 Button { model.chooseFiles() } label: {
                     VStack(spacing: 14) {
                         WordBoxMark(width: 112)
-                            .foregroundStyle(model.dropActive ? Color.accentColor.opacity(0.85) : Color.primary.opacity(0.24))
+                            .background {
+                                if !reduceMotion && !reduceTransparency && contrast != .increased {
+                                    LogoPulse(dropActive: model.dropActive)
+                                        .frame(width: 560, height: 440)
+                                        .allowsHitTesting(false)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .foregroundStyle(model.dropActive ? QueueGeometry.selection.opacity(0.88) : Color.primary.opacity(0.24))
                             .scaleEffect(model.dropActive && !reduceMotion ? 1.04 : 1.0)
                             .animation(morphAnimation, value: model.dropActive)
                         VStack(spacing: 4) {
@@ -273,7 +318,7 @@ struct OtherformView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .foregroundStyle(model.dropActive ? Color.accentColor : Color.primary.opacity(0.88))
+                    .foregroundStyle(model.dropActive ? QueueGeometry.selection : Color.primary.opacity(0.88))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
                 }
@@ -283,80 +328,202 @@ struct OtherformView: View {
                 .help("Choose files (⌘O) or paste from clipboard (⌘V)")
                 .transition(.opacity.combined(with: .scale(scale: 0.98)))
             } else {
-                ScrollViewReader { reader in
-                    ScrollView {
-                        LazyVGrid(columns: fileColumns, spacing: 10) {
-                            ForEach(model.items) { item in
-                                FileTile(
-                                    item: item,
-                                    model: model,
-                                    selected: model.selectedID == item.id,
-                                    busy: model.busy,
-                                    onSelect: { model.selectedID = item.id },
-                                    onQuickLook: { model.toggleQuickLook(for: item.id) },
-                                    onReveal: { model.revealOutputs(for: item.id) },
-                                    onVerify: { model.verifyOutputExistence(for: item.id) },
-                                    retry: { model.start(only: model.target == Model.mergePDFTargetID ? nil : item.id) }
-                                ) {
-                                    withAnimation(morphAnimation) { model.removeItem(item.id) }
-                                }
-                                .id(item.id)
-                                .transition(.asymmetric(
-                                    insertion: .opacity.combined(with: .scale(scale: 0.92)),
-                                    removal: .opacity.combined(with: .scale(scale: 0.9))
-                                ))
-                            }
-
-                            if !model.busy {
-                                AddMoreTile { model.chooseFiles() }
-                            }
-                        }
-                        .padding(12)
+                let items = model.items
+                let selectedID = model.selectedID
+                let busy = model.busy
+                // Files and formats share one recessed concentric canvas with a quiet hairline shelf divider.
+                VStack(spacing: 0) {
+                    Group {
+                        if model.viewMode == .icons { iconGrid(items, selectedID: selectedID, busy: busy) }
+                        else { fileList(items, selectedID: selectedID, busy: busy) }
                     }
-                    .onChange(of: model.selectedID) { _, id in
-                        if let id { reader.scrollTo(id) }
+                    .transition(.opacity)
+                    .frame(height: model.fileViewportHeight)
+
+                    if !model.choices.isEmpty {
+                        Rectangle()
+                            .fill(scheme == .dark ? Color.white.opacity(0.065) : Color.black.opacity(0.06))
+                            .frame(height: 1)
+                            .padding(.horizontal, QueueGeometry.inset)
+                        formatGrid
+                            .padding(.horizontal, QueueGeometry.inset)
+                            .padding(.top, 10)
+                            .padding(.bottom, QueueGeometry.inset)
                     }
                 }
                 .transition(.opacity)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // Empty: the canvas fills the window. Loaded: it hugs files + formats and the window follows.
+        .frame(maxWidth: .infinity, maxHeight: model.items.isEmpty ? .infinity : nil)
+        .fixedSize(horizontal: false, vertical: !model.items.isEmpty)
         .background {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(model.dropActive ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03))
+            CanvasReferenceBridge(model: model)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .background {
+            let shape = RoundedRectangle(cornerRadius: QueueGeometry.canvasRadius, style: .continuous)
+            let wellFill: Color = model.dropActive
+                ? QueueGeometry.selection.opacity(scheme == .dark ? 0.12 : 0.075)
+                : (scheme == .dark ? Color.black.opacity(0.20) : Color.black.opacity(0.038))
+            let borderColor: Color = model.dropActive
+                ? QueueGeometry.selection.opacity(0.78)
+                : (contrast == .increased
+                    ? Color.primary.opacity(0.34)
+                    : (scheme == .dark ? Color.white.opacity(0.085) : Color.black.opacity(0.075)))
+            let borderWidth: CGFloat = model.dropActive ? 1.5 : (contrast == .increased ? 1.25 : 1.0)
+            shape.fill(wellFill)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(
-                            model.dropActive ? Color.accentColor.opacity(0.8) : Color.primary.opacity(contrast == .increased ? 0.25 : 0.08),
-                            style: StrokeStyle(lineWidth: model.dropActive ? 1.75 : 0.75, dash: model.items.isEmpty ? [6, 5] : [])
-                        )
+                    shape.strokeBorder(borderColor, lineWidth: borderWidth)
                 }
+        }
+        .overlay(alignment: .topLeading) {
+            floatingDraggedOverlay
         }
         .scaleEffect(model.dropActive && !reduceMotion ? 1.006 : 1.0)
         .animation(morphAnimation, value: model.dropActive)
     }
 
-    // MARK: - Dynamic Morphing Format Chip Grid
+    @ViewBuilder
+    private var floatingDraggedOverlay: some View {
+        if model.reorderStyle == .live,
+           let dragID = model.dragID,
+           let item = model.items.first(where: { $0.id == dragID }),
+           model.dragFrameInCanvas.width > 0 {
+            let isList = model.viewMode == .list
+            let liftScale: CGFloat = (!reduceMotion && !model.dragSettling) ? (isList ? 1.015 : 1.055) : 1.0
+            FileTile(
+                item: item,
+                model: model,
+                selected: model.selectedID == item.id,
+                busy: model.busy,
+                row: isList,
+                isFloatingPreview: true,
+                onSelect: {},
+                onQuickLook: {},
+                onReveal: {},
+                onVerify: {},
+                retry: {},
+                remove: {}
+            )
+            .frame(width: model.dragFrameInCanvas.width, height: model.dragFrameInCanvas.height)
+            .scaleEffect(liftScale)
+            .shadow(
+                color: .black.opacity(model.dragSettling ? 0 : (scheme == .dark ? 0.34 : 0.20)),
+                radius: model.dragSettling ? 0 : (isList ? 8 : 14),
+                y: model.dragSettling ? 0 : (isList ? 3 : 6)
+            )
+            .animation(reduceMotion ? nil : .spring(duration: 0.18, bounce: 0.0), value: model.dragSettling)
+            .position(x: model.dragFrameInCanvas.midX, y: model.dragFrameInCanvas.midY)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
 
-    private let chipColumns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 6)
+    private func tile(_ item: QueueItem, selectedID: UUID?, busy: Bool, row: Bool) -> some View {
+        FileTile(
+            item: item,
+            model: model,
+            selected: selectedID == item.id,
+            busy: busy,
+            row: row,
+            onSelect: { model.selectedID = item.id },
+            onQuickLook: { model.toggleQuickLook(for: item.id) },
+            onReveal: { model.revealOutputs(for: item.id) },
+            onVerify: { model.verifyOutputExistence(for: item.id) },
+            retry: { model.start(only: model.target == Model.mergePDFTargetID ? nil : item.id) }
+        ) {
+            withAnimation(morphAnimation) { model.removeItem(item.id) }
+        }
+        .id(item.id)
+    }
 
-    private var formatGrid: some View {
-        LazyVGrid(columns: chipColumns, spacing: 6) {
-            ForEach(model.choices) { format in
-                let label = chipLabel(for: format)
-                FormatChip(
-                    title: label.title,
-                    tag: label.tag,
-                    selected: model.target == format.id,
-                    disabled: model.busy
-                ) {
-                    withAnimation(morphAnimation) { model.target = format.id }
+    private func iconGrid(_ items: [QueueItem], selectedID: UUID?, busy: Bool) -> some View {
+        ScrollViewReader { reader in
+            ScrollView {
+                QueueGridLayout {
+                    ForEach(items) { item in
+                        tile(item, selectedID: selectedID, busy: busy, row: false)
+                            .transition(.asymmetric(
+                                insertion: reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)).combined(with: .offset(y: 5)),
+                                removal: reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96))
+                            ))
+                    }
+                    AddMoreTile(disabled: busy) { model.chooseFiles() }
                 }
-                .help(format.name)
-                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            }
+            // Scrolled tiles disappear under the canvas's own concentric edge.
+            .clipShape(RoundedRectangle(cornerRadius: QueueGeometry.canvasRadius, style: .continuous))
+            .scrollBounceBehavior(.basedOnSize)
+            .onChange(of: model.selectedID) { _, id in
+                if let id { reader.scrollTo(id) }
             }
         }
-        .padding(.vertical, 2)
+    }
+
+    /// Finder list view: a quiet header, then one 24 pt row per file with Kind, Size and Result columns.
+    private func fileList(_ items: [QueueItem], selectedID: UUID?, busy: Bool) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Text("Name").frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, ListColumns.icon + 7)
+                Text("Kind").frame(width: ListColumns.kind, alignment: .leading).padding(.leading, ListColumns.gap)
+                Text("Size").frame(width: ListColumns.size, alignment: .trailing)
+                Text("Result").frame(width: ListColumns.result, alignment: .leading).padding(.leading, ListColumns.gap)
+                Color.clear.frame(width: ListColumns.trailing)
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, ListColumns.inset)
+            .frame(height: QueueGeometry.listHeader - 4)
+            .padding(.horizontal, QueueGeometry.inset)
+            .padding(.top, 4)
+            .accessibilityHidden(true)
+
+            ScrollViewReader { reader in
+                ScrollView {
+                    ZStack(alignment: .top) {
+                        // Stationary alternating row stripes so dragged rows never flash light/dark during reorder.
+                        VStack(spacing: 0) {
+                            ForEach(0..<items.count, id: \.self) { rowIndex in
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.primary.opacity(rowIndex.isMultiple(of: 2) ? 0 : 0.035))
+                                    .frame(height: QueueGeometry.rowHeight)
+                            }
+                        }
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+
+                        VStack(spacing: 0) {
+                            ForEach(items) { item in
+                                tile(item, selectedID: selectedID, busy: busy, row: true)
+                                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -4)))
+                            }
+                            AddFilesRow(disabled: busy) { model.chooseFiles() }
+                        }
+                    }
+                    .padding(.horizontal, QueueGeometry.inset)
+                    .padding(.bottom, 6)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: model.selectedID) { _, id in
+                    if let id { reader.scrollTo(id) }
+                }
+            }
+        }
+    }
+
+    // MARK: - Dynamic Morphing Format Capsule Shelf
+
+    private var formatGrid: some View {
+        FormatSelectorGrid(
+            choices: model.choices,
+            selectedID: model.target,
+            disabled: model.busy,
+            labelFor: chipLabel(for:),
+            onSelect: { id in withAnimation(morphAnimation) { model.target = id } }
+        )
     }
 
     // MARK: - Compact Bottom Action Row
@@ -364,42 +531,13 @@ struct OtherformView: View {
     @ViewBuilder
     private var actionRow: some View {
         let content = HStack(spacing: 10) {
-            Menu {
-                Button {
-                    model.outputDirectory = nil
-                } label: {
-                    if model.outputDirectory == nil { Label("Same Folder", systemImage: "checkmark") }
-                    else { Text("Same Folder") }
-                }
-                Button("Desktop") { model.outputDirectory = URL.desktopDirectory }
-                Button("Downloads") { model.outputDirectory = URL.downloadsDirectory }
-                Divider()
-                Button("Choose Folder…") { model.chooseOutput() }
-            } label: {
-                HStack(spacing: 6) {
-                    TablerIcon(glyph: .folder, size: 13.5, strokeWidth: 1.85)
-                        .foregroundStyle(.secondary)
-                    Text(model.outputDirectory?.lastPathComponent ?? "Same folder")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background {
-                    Capsule().fill(Color.primary.opacity(0.055))
-                }
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize(horizontal: true, vertical: false)
-            .disabled(model.busy)
-            .help(model.outputDirectory?.path ?? "Save beside each original file")
+            destinationButton
 
             Spacer(minLength: 8)
 
             if hasOptions {
                 optionsButton
-                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
             }
 
             primaryActionButton
@@ -411,6 +549,16 @@ struct OtherformView: View {
             GlassEffectContainer(spacing: 10) { content }
         } else {
             content
+        }
+    }
+
+    @ViewBuilder
+    private var destinationButton: some View {
+        let control = OutputDestinationButton(model: model, hovered: $folderHovered)
+        if #available(macOS 26, *) {
+            control.glassEffectID("destination", in: glassNS)
+        } else {
+            control
         }
     }
 
@@ -446,7 +594,7 @@ struct OtherformView: View {
                     TablerIcon(glyph: .playerStop, size: 12, strokeWidth: 2.1)
                     Text("Stop")
                 }
-                .frame(width: 94)
+                .frame(width: 96)
             }
             .buttonStyle(TactileGlassButtonStyle())
             .keyboardShortcut(.cancelAction)
@@ -467,9 +615,10 @@ struct OtherformView: View {
                 withAnimation(morphAnimation) { model.start() }
             } label: {
                 Text(labelText)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
                     .monospacedDigit()
                     .lineLimit(1)
-                    .frame(width: model.pending == 0 ? 110 : 94)
+                    .frame(width: model.pending == 0 ? 112 : 96)
             }
             .buttonStyle(TactileGlassButtonStyle(prominent: true))
             .keyboardShortcut(.defaultAction)
@@ -593,15 +742,417 @@ struct OtherformView: View {
     }
 }
 
-// MARK: - Tactile Format Grid Chip
+// MARK: - Output Destination Capsule (High-Contrast SwiftUI Button + Anchored Native NSMenu)
+
+private struct OutputDestinationButton: View {
+    @Bindable var model: Model
+    @Binding var hovered: Bool
+    @State private var anchorView: NSView?
+    @State private var menuRunner = DestinationMenuRunner()
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isCustom: Bool { model.outputDirectory != nil }
+    private var labelTitle: String { model.outputDirectory?.lastPathComponent ?? "Same folder" }
+
+    var body: some View {
+        let primaryInk: Color = scheme == .dark ? Color.white.opacity(0.94) : Color.black.opacity(0.86)
+        let secondaryInk: Color = scheme == .dark ? Color.white.opacity(hovered ? 0.82 : 0.64) : Color.black.opacity(hovered ? 0.72 : 0.56)
+        let chevronInk: Color = scheme == .dark ? Color.white.opacity(hovered ? 0.70 : 0.48) : Color.black.opacity(hovered ? 0.60 : 0.42)
+
+        Button {
+            showMenu()
+        } label: {
+            HStack(spacing: 6) {
+                TablerIcon(glyph: .folder, size: 14, strokeWidth: 1.9)
+                    .foregroundStyle(isCustom ? QueueGeometry.selection : secondaryInk)
+                Text(labelTitle)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(primaryInk)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                TablerIcon(glyph: .selector, size: 12, strokeWidth: 1.95)
+                    .foregroundStyle(chevronInk)
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 10)
+            .frame(height: 34)
+            .frame(maxWidth: 186)
+            .modifier(GlassCapsuleModifier(interactive: !model.busy))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(ChipPressStyle())
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(model.busy)
+        .background {
+            MenuAnchorBridge(anchorView: $anchorView)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .onHover { hovered = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
+        .accessibilityLabel("Output folder: \(labelTitle)")
+        .help(model.outputDirectory?.path ?? "Save beside each original file")
+    }
+
+    private func showMenu() {
+        guard let anchor = anchorView else { return }
+        let menu = NSMenu()
+        menuRunner.actions.removeAll()
+        var activeItem: NSMenuItem?
+
+        func add(_ title: String, checked: Bool = false, action: @escaping () -> Void) {
+            let item = menu.addItem(withTitle: title, action: #selector(DestinationMenuRunner.run(_:)), keyEquivalent: "")
+            item.target = menuRunner
+            item.tag = menuRunner.actions.count
+            if checked {
+                item.state = .on
+                activeItem = item
+            }
+            menuRunner.actions.append(action)
+        }
+
+        let currentPath = model.outputDirectory?.standardizedFileURL.path
+        let desktopPath = URL.desktopDirectory.standardizedFileURL.path
+        let downloadsPath = URL.downloadsDirectory.standardizedFileURL.path
+
+        add("Same Folder", checked: currentPath == nil) { model.outputDirectory = nil }
+        add("Desktop", checked: currentPath == desktopPath) { model.outputDirectory = URL.desktopDirectory }
+        add("Downloads", checked: currentPath == downloadsPath) { model.outputDirectory = URL.downloadsDirectory }
+        menu.addItem(.separator())
+        add("Choose Folder…") { model.chooseOutput() }
+        if let dir = model.outputDirectory {
+            menu.addItem(.separator())
+            add("Show \"\(dir.lastPathComponent)\" in Finder") {
+                NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: dir.path)
+            }
+        }
+
+        menu.popUp(positioning: activeItem, at: NSPoint(x: 0, y: anchor.bounds.height + 6), in: anchor)
+    }
+}
+
+private final class DestinationMenuRunner: NSObject {
+    var actions: [() -> Void] = []
+    @objc func run(_ sender: NSMenuItem) {
+        guard actions.indices.contains(sender.tag) else { return }
+        actions[sender.tag]()
+    }
+}
+
+private struct MenuAnchorBridge: NSViewRepresentable {
+    @Binding var anchorView: NSView?
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { anchorView = view }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if anchorView !== nsView {
+            DispatchQueue.main.async { anchorView = nsView }
+        }
+    }
+}
+
+// MARK: - Honeycomb Equal-Width Capsule Layout (Hexagonal Half-Pitch Row Stagger)
+
+private struct HoneycombCapsuleLayout: Layout {
+    static let maxColumns = 6
+    static let pillHeight: CGFloat = 33
+    static let hSpacing: CGFloat = 7.5
+    static let vSpacing: CGFloat = 7
+    static let maxPillWidth: CGFloat = 84
+
+    static func rowCounts(for count: Int) -> [Int] {
+        guard count > 0 else { return [] }
+        if count <= maxColumns { return [count] }
+        let rows = Int(ceil(Double(count) / Double(maxColumns)))
+        let base = count / rows
+        let rem = count % rows
+        var best: [Int] = Array(repeating: base, count: rows)
+        var bestScore = Int.min
+        let limit = 1 << rows
+        for mask in 0..<limit where mask.nonzeroBitCount == rem {
+            var arr = [Int]()
+            arr.reserveCapacity(rows)
+            for i in 0..<rows {
+                arr.append(base + ((mask >> i) & 1))
+            }
+            var alternations = 0
+            for i in 0..<(rows - 1) where arr[i] != arr[i + 1] {
+                alternations += 1
+            }
+            var symmetry = 0
+            for i in 0..<rows where arr[i] == arr[rows - 1 - i] {
+                symmetry += 1
+            }
+            let topBias = arr[0] - arr[rows - 1]
+            let score = alternations * 100 + symmetry * 10 + topBias
+            if score > bestScore {
+                bestScore = score
+                best = arr
+            }
+        }
+        return best
+    }
+
+    private struct Geometry {
+        let rows: [Int]
+        let shifts: [CGFloat]
+        let pillWidth: CGFloat
+        let midUnit: CGFloat
+    }
+
+    private func computeGeometry(maxWidth: CGFloat, count: Int) -> Geometry {
+        let rows = Self.rowCounts(for: count)
+        guard !rows.isEmpty else {
+            return Geometry(rows: [], shifts: [], pillWidth: Self.maxPillWidth, midUnit: 0)
+        }
+        var shifts = Array(repeating: CGFloat(0), count: rows.count)
+        for r in 1..<rows.count {
+            if rows[r] != rows[r - 1] {
+                // Counts differ by 1: natural centering already staggers centers by exact 0.5 pitch.
+                shifts[r] = shifts[r - 1]
+            } else {
+                // Equal row counts: flip half-pitch shift so adjacent rows always interlock like hexagons.
+                shifts[r] = abs(shifts[r - 1]) < 0.001 ? 0.5 : 0.0
+            }
+        }
+        var minU = CGFloat.greatestFiniteMagnitude
+        var maxU = -CGFloat.greatestFiniteMagnitude
+        for r in 0..<rows.count {
+            let start = -CGFloat(rows[r] - 1) / 2.0 + shifts[r]
+            let end = start + CGFloat(rows[r] - 1)
+            minU = min(minU, start)
+            maxU = max(maxU, end)
+        }
+        let span = max(0, maxU - minU)
+        let fitted = (maxWidth - span * Self.hSpacing) / (span + 1.0)
+        let pillWidth = max(56, min(Self.maxPillWidth, floor(fitted * 2) / 2))
+        return Geometry(rows: rows, shifts: shifts, pillWidth: pillWidth, midUnit: (minU + maxU) / 2.0)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? 508
+        let rows = Self.rowCounts(for: subviews.count)
+        let totalHeight = CGFloat(rows.count) * Self.pillHeight + CGFloat(max(0, rows.count - 1)) * Self.vSpacing
+        return CGSize(width: maxWidth, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let geo = computeGeometry(maxWidth: bounds.width, count: subviews.count)
+        let pitch = geo.pillWidth + Self.hSpacing
+        var subviewIndex = 0
+        for r in 0..<geo.rows.count {
+            let count = geo.rows[r]
+            let startUnit = -CGFloat(count - 1) / 2.0 + geo.shifts[r]
+            let topY = bounds.minY + CGFloat(r) * (Self.pillHeight + Self.vSpacing)
+            for j in 0..<count {
+                guard subviewIndex < subviews.count else { return }
+                let centerX = bounds.midX + (startUnit + CGFloat(j) - geo.midUnit) * pitch
+                subviews[subviewIndex].place(
+                    at: CGPoint(x: centerX - geo.pillWidth / 2.0, y: topY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: geo.pillWidth, height: Self.pillHeight)
+                )
+                subviewIndex += 1
+            }
+        }
+    }
+}
+
+// MARK: - Format Selector (120 Hz Metal Particle Flight + Complete Under-Fill + Native Liquid Glass Tinting)
+
+private struct FormatAnchors: PreferenceKey {
+    static var defaultValue: [String: Anchor<CGRect>] { [:] }
+    static func reduce(value: inout [String: Anchor<CGRect>], nextValue: () -> [String: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { $1 })
+    }
+}
+
+private struct FormatSelectorGrid: View {
+    let choices: [Format]
+    let selectedID: String
+    let disabled: Bool
+    let labelFor: (Format) -> (title: String, tag: String?)
+    let onSelect: (String) -> Void
+
+    @State private var pillRects: [String: CGRect] = [:]
+    @State private var lastSelectedID: String = ""
+    @State private var introPending = true
+    @State private var flightToken = 0
+    @State private var flightRequest: FormatFlightRequest? = nil
+    /// Button currently receiving the 120 Hz Metal fill underneath clear glass.
+    @State private var fillingID: String? = nil
+    /// Button whose white label has lit up in sync with the arriving fluid front.
+    @State private var litID: String? = nil
+    /// Button holding the settled native Liquid Glass `.tint(QueueGeometry.selection)`.
+    @State private var tintedID: String? = nil
+    @State private var transitionTask: Task<Void, Never>? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var glass: Bool {
+        if #available(macOS 26, *) { return !reduceTransparency }
+        return false
+    }
+
+    private var animated: Bool {
+        !reduceMotion && !reduceTransparency && contrast != .increased
+    }
+
+    var body: some View {
+        let shelf = HoneycombCapsuleLayout {
+            ForEach(choices) { format in
+                let label = labelFor(format)
+                FormatChip(
+                    formatID: format.id,
+                    title: label.title,
+                    tag: label.tag,
+                    selected: selectedID == format.id,
+                    lit: litID == format.id,
+                    filling: fillingID == format.id,
+                    tinted: tintedID == format.id,
+                    disabled: disabled,
+                    glass: glass
+                ) {
+                    onSelect(format.id)
+                }
+                .help(format.name)
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            }
+        }
+
+        Group {
+            if #available(macOS 26, *), glass {
+                GlassEffectContainer(spacing: 4) { shelf }
+            } else {
+                shelf
+            }
+        }
+        .backgroundPreferenceValue(FormatAnchors.self) { anchors in
+            GeometryReader { proxy in
+                let resolved = anchors.mapValues { proxy[$0] }
+                FormatFlowMetalView(request: flightRequest, animated: animated)
+                    .padding(-FormatFlowMetrics.padding)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .onAppear {
+                        pillRects = resolved
+                        triggerIntroIfReady(rects: resolved)
+                    }
+                    .onChange(of: resolved) { _, newRects in
+                        pillRects = newRects
+                        if introPending {
+                            triggerIntroIfReady(rects: newRects)
+                        }
+                    }
+            }
+        }
+        .onChange(of: selectedID) { old, new in
+            guard old != new else { return }
+            lastSelectedID = old
+            startFlight(from: old, to: new)
+        }
+        .onChange(of: choices.map(\.id)) { _, _ in
+            settleSelection()
+        }
+        .onChange(of: animated) { _, enabled in
+            if !enabled { settleSelection() }
+        }
+        .onDisappear { settleSelection() }
+    }
+
+    private func settleSelection() {
+        transitionTask?.cancel()
+        transitionTask = nil
+        flightRequest = nil
+        fillingID = nil
+        litID = selectedID
+        tintedID = selectedID
+        lastSelectedID = selectedID
+        introPending = false
+    }
+
+    private func triggerIntroIfReady(rects: [String: CGRect]) {
+        guard introPending, let targetRect = rects[selectedID], targetRect.width > 1 else { return }
+        introPending = false
+        lastSelectedID = selectedID
+        guard animated else {
+            litID = selectedID
+            tintedID = selectedID
+            return
+        }
+        let duration = FormatFlowMetrics.duration(from: nil, to: targetRect)
+        flightToken &+= 1
+        fillingID = selectedID
+        litID = nil
+        tintedID = nil
+        flightRequest = FormatFlightRequest(token: flightToken, sourceRect: nil, targetRect: targetRect, duration: duration, isIntro: true)
+        scheduleHandoff(for: selectedID, duration: duration)
+    }
+
+    private func startFlight(from oldID: String, to newID: String) {
+        transitionTask?.cancel()
+        guard animated, let targetRect = pillRects[newID], targetRect.width > 1 else {
+            settleSelection()
+            return
+        }
+        let sourceRect = pillRects[oldID]
+        let duration = FormatFlowMetrics.duration(from: sourceRect, to: targetRect)
+        flightToken &+= 1
+        // Release source tint & label immediately as the 640 GPU particles erupt from it.
+        withAnimation(.easeOut(duration: 0.11)) {
+            litID = nil
+            tintedID = nil
+        }
+        fillingID = newID
+        flightRequest = FormatFlightRequest(token: flightToken, sourceRect: sourceRect, targetRect: targetRect, duration: duration, isIntro: false)
+        scheduleHandoff(for: newID, duration: duration)
+    }
+
+    private func scheduleHandoff(for id: String, duration: Double) {
+        transitionTask?.cancel()
+        transitionTask = Task { @MainActor in
+            // Illuminate white typography right as the fluid wave sweeps underneath the label (~36% into flight).
+            let lightDelay = duration * 0.36
+            try? await Task.sleep(for: .seconds(lightDelay))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.13)) {
+                litID = id
+            }
+
+            // Engage native Liquid Glass `.tint(QueueGeometry.selection)` as the Metal under-fill reaches 100%.
+            let tintDelay = max(0.01, duration * 0.78 - lightDelay)
+            try? await Task.sleep(for: .seconds(tintDelay))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.14)) {
+                tintedID = id
+                fillingID = nil
+            }
+        }
+    }
+}
 
 struct FormatChip: View {
+    let formatID: String
     let title: String
     let tag: String?
     let selected: Bool
+    /// White typography lit in sync with arrival.
+    let lit: Bool
+    /// Receiving 120 Hz Metal under-fill through clear glass.
+    let filling: Bool
+    /// Settled native Liquid Glass `.tint(QueueGeometry.selection)`.
+    let tinted: Bool
     let disabled: Bool
+    var glass = false
     let action: () -> Void
-    @ViewState<Bool> private var hovered = false
+    @State private var hovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -609,41 +1160,69 @@ struct FormatChip: View {
         Button(action: action) {
             VStack(spacing: 1) {
                 Text(title)
-                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                    .font(.system(size: 12, weight: lit ? .semibold : .medium))
                     .lineLimit(1)
                 if let tag {
                     Text(tag)
                         .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(selected ? Color.accentColor.opacity(0.9) : Color.secondary)
+                        .foregroundStyle(lit ? Color.white.opacity(0.90) : Color.secondary)
                         .lineLimit(1)
                 }
             }
-            .foregroundStyle(selected ? Color.accentColor : Color.primary.opacity(hovered ? 1 : 0.85))
-            .frame(maxWidth: .infinity)
-            .frame(height: 34)
+            .foregroundStyle(lit ? Color.white : Color.primary.opacity(hovered ? 1.0 : 0.92))
+            .minimumScaleFactor(0.88)
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, minHeight: HoneycombCapsuleLayout.pillHeight, maxHeight: HoneycombCapsuleLayout.pillHeight)
             .background {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(
-                        selected
-                            ? Color.accentColor.opacity(0.16)
-                            : Color.primary.opacity(hovered ? 0.08 : 0.04)
-                    )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(
-                                selected
-                                    ? Color.accentColor.opacity(0.75)
-                                    : Color.primary.opacity(contrast == .increased ? 0.28 : 0.07),
-                                lineWidth: selected ? 1.25 : 0.75
-                            )
-                    }
+                let shape = Capsule(style: .continuous)
+                if !glass {
+                    shape.fill(selected ? QueueGeometry.selection : Color.primary.opacity(hovered ? 0.085 : 0.045))
+                        .animation(.easeOut(duration: 0.16), value: selected)
+                }
+                if contrast == .increased {
+                    shape.strokeBorder(selected ? QueueGeometry.selection : Color.secondary, lineWidth: 1)
+                }
             }
+            .modifier(ChipGlass(enabled: glass, filling: filling, tinted: tinted, interactive: !disabled))
+            .contentShape(Capsule(style: .continuous))
         }
+        .accessibilityLabel(Text([title, tag].compactMap { $0 }.joined(separator: " ")))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .anchorPreference(key: FormatAnchors.self, value: .bounds) { [formatID: $0] }
         .buttonStyle(ChipPressStyle())
         .disabled(disabled)
         .onHover { hovered = $0 }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: selected)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
+    }
+}
+
+/// Native Liquid Glass tinting for the settled selected button, clear lens while Metal particles fill underneath,
+/// and regular interactive glass for unselected buttons.
+private struct ChipGlass: ViewModifier {
+    let enabled: Bool
+    let filling: Bool
+    let tinted: Bool
+    let interactive: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *), enabled {
+            content.glassEffect(variant, in: Capsule(style: .continuous))
+        } else {
+            content
+        }
+    }
+
+    @available(macOS 26, *)
+    private var variant: Glass {
+        let base: Glass
+        if tinted {
+            base = .regular.tint(QueueGeometry.selection)
+        } else if filling {
+            base = .clear
+        } else {
+            base = .regular
+        }
+        return interactive ? base.interactive() : base
     }
 }
 
@@ -655,19 +1234,19 @@ private struct ChipPressStyle: ButtonStyle {
         configuration.label
             .scaleEffect(configuration.isPressed && enabled && !reduceMotion ? 0.96 : 1.0)
             .opacity(enabled ? 1 : 0.45)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 
 // MARK: - Options Popover (Quality, Max Size, Target File Size Cap, Strip EXIF/Metadata)
 
 struct OptionsView: View {
-    @ObservedObject var model: Model
+    @Bindable var model: Model
 
     private var hasImage: Bool { model.activeFiles.contains { $0.family == .image } }
     private var hasVideo: Bool { model.activeFiles.contains { $0.family == .video } }
     private var hasAudio: Bool { model.activeFiles.contains { $0.family == .audio } }
-    private var targetFamily: Family? { Engine.formats.first(where: { $0.id == model.target })?.family }
+    private var targetFamily: Family? { Engine.formatByID[model.target]?.family }
     private var outputVideo: Bool { targetFamily == .video }
     private var outputImage: Bool { targetFamily == .image || model.target == "pdf" }
     private var hasPDF: Bool { model.activeFiles.contains { $0.family == .pdf } && model.target != "txt" && model.target != Model.mergePDFTargetID }
@@ -679,10 +1258,18 @@ struct OptionsView: View {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ViewState private var sheets: [String] = []
-    @ViewState private var estimate: String?
+    @State private var sheets: [String] = []
+    @State private var estimate: String?
     private var estimateKey: String {
         "\(model.activeFiles.first?.id.uuidString ?? "")-\(model.target)-\(model.quality)-\(model.maxDimension)-\(model.limitKB)-\(model.losslessWebP)"
+    }
+
+    private func option(_ title: String, _ setting: Binding<Bool>) -> some View {
+        HStack {
+            Text(title)
+            Spacer(minLength: 8)
+            Toggle(title, isOn: setting).labelsHidden()
+        }
     }
 
     private var compression: some View {
@@ -703,16 +1290,16 @@ struct OptionsView: View {
             if model.limitText.isEmpty {
                 HStack(spacing: 12) {
                     Spacer()
-                    ForEach([8,25,50], id: \.self) { n in
+                    ForEach([8, 25, 50], id: \.self) { n in
                         Button("\(n) MB") { model.limitUnit = 1000; model.limitText = String(n) }
-                            .buttonStyle(.link).font(.caption)
+                            .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.small)
                     }
                 }
             }
             if model.limitKB < 0 {
                 Text("Enter at least 1 KB or clear the field.").foregroundStyle(.red).font(.caption)
             } else if model.limitKB > 0 {
-                Toggle("Allow smaller dimensions", isOn: $model.allowResize)
+                option("Allow smaller dimensions", $model.allowResize)
                     .controlSize(.small)
                 if model.target == "png" {
                     Text(model.allowResize ? "PNG keeps transparency and only shrinks if needed." : "PNG is lossless. Allow smaller dimensions if the file exceeds the limit.")
@@ -720,7 +1307,7 @@ struct OptionsView: View {
                 }
             }
             if model.target == "webp" {
-                Toggle("Lossless WebP", isOn: $model.losslessWebP).controlSize(.small)
+                option("Lossless WebP", $model.losslessWebP).controlSize(.small)
             }
             if let first = model.activeFiles.first, model.activeFiles.count == 1 {
                 Divider()
@@ -742,7 +1329,7 @@ struct OptionsView: View {
                 return
             }
             guard first.family == .image,
-                  ["png","jpg","heic","avif","webp"].contains(model.target), model.limitKB >= 0 else { return }
+                  ["png", "jpg", "heic", "avif", "webp"].contains(model.target), model.limitKB >= 0 else { return }
             let url = first.url, format = model.target
             var settings = Options()
             settings.quality = Int(model.quality)
@@ -761,8 +1348,14 @@ struct OptionsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(model.hasWorkbook ? "Export" : "Options")
-                .font(.system(size: 14, weight: .semibold))
+            HStack {
+                Text(model.hasWorkbook ? "Export" : "Options")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Text(model.target == Model.mergePDFTargetID ? "PDF" : model.target.uppercased())
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
 
             if model.hasWorkbook {
                 HStack {
@@ -798,6 +1391,7 @@ struct OptionsView: View {
                         Text("\(Int(model.quality))%")
                             .contentTransition(reduceMotion ? .identity : .numericText())
                             .monospacedDigit()
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: Int(model.quality))
                             .foregroundStyle(.secondary)
                     }
                     Slider(value: $model.quality, in: 1...100, step: 1)
@@ -805,7 +1399,12 @@ struct OptionsView: View {
                 }
             }
 
-            if model.canLimit { compression }
+            if model.canLimit {
+                compression
+                    .padding(12)
+                    .background(Color.primary.opacity(0.04), in: .rect(cornerRadius: 14))
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: model.limitKB > 0)
+            }
 
             if hasImage || (hasVideo && (outputVideo || targetFamily == .image)) || (hasAudio && outputImage) {
                 HStack {
@@ -824,17 +1423,17 @@ struct OptionsView: View {
             }
 
             if hasImage || hasVideo || hasAudio || hasPDF {
-                Toggle("Strip metadata (EXIF & GPS)", isOn: $model.stripMetadata)
+                option("Strip metadata (EXIF & GPS)", $model.stripMetadata)
                     .help("Remove camera EXIF, GPS location, and container tags from output files")
             }
 
             if hasImage {
-                Toggle("First frame only", isOn: $model.firstFrame)
+                option("First frame only", $model.firstFrame)
                     .help("Use the first frame of an animated or multipage image")
             }
 
             if hasAudio && outputImage {
-                Toggle("Spectrogram view", isOn: $model.spectrogram)
+                option("Spectrogram view", $model.spectrogram)
                     .help("Render a frequency spectrogram instead of a waveform")
             }
 
@@ -872,8 +1471,11 @@ struct OptionsView: View {
             }
         }
         .font(.system(size: 13))
+        .toggleStyle(.switch)
+        .controlSize(.small)
         .padding(18)
-        .frame(width: 312)
+        .frame(width: 326)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: model.losslessWebP)
         .disabled(model.busy)
     }
 

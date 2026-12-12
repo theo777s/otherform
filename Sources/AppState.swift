@@ -1,10 +1,10 @@
 import AppKit
 import ImageIO
+import Observation
 import QuickLookUI
+import QuickLookThumbnailing
 import SwiftUI
 import UniformTypeIdentifiers
-
-typealias ViewState<Value> = SwiftUI.State<Value>
 
 // MARK: - Queue Model (Zero Disk I/O in View Body + Async Thumbnails + Size Delta)
 
@@ -67,30 +67,31 @@ struct QueueItem: Identifiable, Equatable {
 
 // MARK: - App State & Parallel Conversion Orchestrator
 
-final class Model: ObservableObject {
+@Observable
+final class Model {
     static let mergePDFTargetID = "merge-pdf"
 
-    @Published var items: [QueueItem] = [] {
+    var items: [QueueItem] = [] {
         didSet {
             if oldValue.count != items.count || oldValue.first?.id != items.first?.id { sheetNumber = "" }
         }
     }
-    @Published var choices: [Format] = []
-    @Published var target = "png"
-    @Published var quality = 85.0
-    @Published var maxDimension = 0
-    @Published var dpi = 144
-    @Published var firstPage = 1
-    @Published var lastPage = 0
-    @Published var firstFrame = false
-    @Published var spectrogram = false
-    @Published var stripMetadata = false
-    @Published var limitText = ""
-    @Published var limitUnit = 1000
-    @Published var allowResize = false
-    @Published var losslessWebP = false
-    @Published var sheetNumber = ""
-    @Published var completionSound = UserDefaults.standard.bool(forKey: "completionSound") {
+    var choices: [Format] = []
+    var target = "png"
+    var quality = 85.0
+    var maxDimension = 0
+    var dpi = 144
+    var firstPage = 1
+    var lastPage = 0
+    var firstFrame = false
+    var spectrogram = false
+    var stripMetadata = false
+    var limitText = ""
+    var limitUnit = 1000
+    var allowResize = false
+    var losslessWebP = false
+    var sheetNumber = ""
+    var completionSound = UserDefaults.standard.bool(forKey: "completionSound") {
         didSet { UserDefaults.standard.set(completionSound, forKey: "completionSound") }
     }
     var activeFiles: [QueueItem] { pending == 0 ? items : items.filter { $0.state != .done } }
@@ -103,7 +104,14 @@ final class Model: ObservableObject {
     }
     var hasWorkbook: Bool { activeFiles.contains { $0.ext.lowercased() == "xlsx" } }
     var invalidOptions: Bool { limitKB < 0 || (hasWorkbook && !sheetNumber.isEmpty && (Int(sheetNumber) ?? 0) < 1) }
-    private let recoveryKey = "unfinishedConversions"
+    @ObservationIgnored private let recoveryKey = "unfinishedConversions"
+    @ObservationIgnored private let thumbnailQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "local.otherform.thumbnails"
+        q.qualityOfService = .utility
+        q.maxConcurrentOperationCount = 4
+        return q
+    }()
     func recoverInterrupted() {
         guard let paths = UserDefaults.standard.stringArray(forKey: recoveryKey), !paths.isEmpty else { return }
         UserDefaults.standard.removeObject(forKey: recoveryKey)
@@ -144,19 +152,44 @@ final class Model: ObservableObject {
         let moved = items.remove(at: i)
         items.insert(moved, at: j)
     }
-    @Published var outputDirectory: URL? = nil
-    @Published var busy = false
-    @Published var dropActive = false
-    @Published var selectedID: UUID? = nil
-    @Published var message = ""
-    @Published var availableUpdate: ReleaseUpdate? = nil
-    @Published var updatingStatus: String? = nil
-    @Published var toolStatus: ToolStatus? = nil
-    @Published var toolBannerDismissed = false
-    @Published var finderExtensionEnabled = false
+    var outputDirectory: URL? = nil
+    var busy = false
+    var dropActive = false
+    var selectedID: UUID? = nil
+    // Tile being moved by hand and its offset from its grid slot.
+    enum ReorderStyle: String, CaseIterable { case live, system }
+    /// Finder-style presentation of the queue: large thumbnails, or a tight list with columns.
+    enum ViewMode: String, CaseIterable { case icons, list }
+    var viewMode: ViewMode = ViewMode(rawValue: UserDefaults.standard.string(forKey: "viewMode") ?? "") ?? .icons {
+        didSet {
+            guard viewMode != oldValue else { return }
+            UserDefaults.standard.set(viewMode.rawValue, forKey: "viewMode")
+            updateWindowSize(animated: true)
+        }
+    }
+    /// How a file tile is moved: `live` carries the tile itself; `system` uses a native drag image.
+    var reorderStyle: ReorderStyle = ReorderStyle(rawValue: UserDefaults.standard.string(forKey: "reorderStyle") ?? "") ?? .live {
+        didSet { UserDefaults.standard.set(reorderStyle.rawValue, forKey: "reorderStyle") }
+    }
+    var dragID: UUID? = nil
+    var dragFrameInCanvas: CGRect = .zero
+    var dragSettling: Bool = false
+    @ObservationIgnored var dragToken: Int = 0
+    @ObservationIgnored weak var canvasReferenceView: NSView?
+    @ObservationIgnored weak var queueScrollView: NSScrollView?
+    var message = ""
+    var availableUpdate: ReleaseUpdate? = nil
+    var updatingStatus: String? = nil
+    var toolStatus: ToolStatus? = nil
+    var toolBannerDismissed = false
+    var finderExtensionEnabled = false
 
-    var cancellation: Cancellation?
-    weak var window: NSWindow?
+    @ObservationIgnored var cancellation: Cancellation?
+    // Files can arrive before the window exists (launch, Services, Finder), so
+    // size it the moment it is attached; otherwise the canvas absorbs the error.
+    @ObservationIgnored weak var window: NSWindow? {
+        didSet { if window !== oldValue { updateWindowSize(animated: false) } }
+    }
 
     var pending: Int { items.filter { $0.state != .done }.count }
     var finished: Int { items.filter { $0.state == .done }.count }
@@ -187,6 +220,16 @@ final class Model: ObservableObject {
                 self.refreshChoices()
             }
         }
+        #if MOTION_PREVIEW
+        // OTHERFORM_PREVIEW_FILES=a:b preloads the queue so a preview can be
+        // inspected without dragging files in by hand.
+        if let list = ProcessInfo.processInfo.environment["OTHERFORM_PREVIEW_FILES"] {
+            let urls = list.split(separator: ":").map { URL(fileURLWithPath: String($0)) }
+            // OTHERFORM_PREVIEW_DELAY=seconds waits first, so the empty-to-loaded change can be watched.
+            let delay = Double(ProcessInfo.processInfo.environment["OTHERFORM_PREVIEW_DELAY"] ?? "") ?? 0
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.add(urls) }
+        }
+        #endif
     }
 
     private static func checkFinderExtensionEnabled() -> Bool {
@@ -206,6 +249,9 @@ final class Model: ObservableObject {
     }
 
     func toggleFinderExtension() {
+        #if MOTION_PREVIEW
+        message = "This action is unavailable in the preview."
+        #else
         let enable = !finderExtensionEnabled
         DispatchQueue.global(qos: .userInitiated).async {
             let p = Process()
@@ -228,6 +274,7 @@ final class Model: ObservableObject {
                 self.updateWindowSize(animated: true)
             }
         }
+        #endif
     }
 
     func refreshToolStatus() {
@@ -249,9 +296,13 @@ final class Model: ObservableObject {
         if canMergePDF {
             list.append(Format(id: Self.mergePDFTargetID, name: "Merge into a single PDF", family: .pdf))
         }
+        let choicesChanged = choices.count != list.count || items.isEmpty
         choices = list
         if !choices.contains(where: { $0.id == target }) {
             target = choices.first?.id ?? ""
+        }
+        if choicesChanged {
+            measuredContentHeight = 0
         }
         updateWindowSize(animated: true)
     }
@@ -264,32 +315,76 @@ final class Model: ObservableObject {
         if items.isEmpty {
             targetHeight = 360 + bannerH
         } else {
-            let fileTileCount = items.count + 1
-            let fileRows = min(2, max(1, Int(ceil(Double(fileTileCount) / 4.0))))
-            let fileCanvasH: CGFloat = CGFloat(fileRows) * 116 + CGFloat(max(0, fileRows - 1)) * 10 + 24
-
-            let formatRows = choices.isEmpty ? 0 : Int(ceil(Double(choices.count) / 6.0))
-            let formatGridH: CGFloat = formatRows == 0 ? 0 : CGFloat(formatRows) * 34 + CGFloat(max(0, formatRows - 1)) * 6 + 4
-            let formatSpacing: CGFloat = formatRows == 0 ? 0 : 10
-
-            targetHeight = 42 + fileCanvasH + bannerH + 10 + formatGridH + formatSpacing + 34 + 14
+            // Loaded content sizes itself (files, honeycomb format rows, actions); once measured it wins over
+            // this exact formula, and retargeting keeps in-flight animations from leaving a chin.
+            targetHeight = measuredContentHeight > 0 ? measuredContentHeight : 40 + fileCanvasHeight + bannerH + 10 + 34 + 12
         }
 
         let current = window.frame
-        if abs(current.height - targetHeight) < 1 && abs(current.width - width) < 1 { return }
+        if resizing && abs(activeTargetHeight - targetHeight) < 0.5 && abs(current.width - width) < 1 { return }
+        if !resizing && abs(current.height - targetHeight) < 0.5 && abs(current.width - width) < 1 { return }
+
         let screen = window.screen?.visibleFrame ?? current
         let newOriginY = max(screen.minY, min(current.maxY, screen.maxY) - targetHeight)
         let newFrame = NSRect(x: current.origin.x, y: newOriginY, width: width, height: targetHeight)
-        let shouldAnimate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let shouldAnimate = (animated || resizing) && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        resizeGeneration &+= 1
+        let gen = resizeGeneration
+        activeTargetHeight = targetHeight
+
         if shouldAnimate {
+            resizing = true
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.28
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                ctx.duration = animated ? 0.24 : 0.16
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.85, 0.28, 1)
                 window.animator().setFrame(newFrame, display: true)
+            } completionHandler: { [weak self] in
+                guard let self, self.resizeGeneration == gen else { return }
+                self.resizing = false
+                let expected = self.items.isEmpty ? (360 + (self.hasActiveBanner ? 44 : 0)) : (self.measuredContentHeight > 0 ? self.measuredContentHeight : self.activeTargetHeight)
+                if abs(window.frame.height - expected) >= 1 {
+                    self.updateWindowSize(animated: false)
+                }
             }
         } else {
+            resizing = false
             window.setFrame(newFrame, display: true)
         }
+    }
+
+    /// Icons: one or two rows of tiles with the 12 pt inset on every side.
+    /// List: header plus up to eight rows (and the Add row), then it scrolls.
+    var fileViewportHeight: CGFloat {
+        switch viewMode {
+        case .icons:
+            let rows = min(2, max(1, Int(ceil(Double(items.count + 1) / 4.0))))
+            return CGFloat(rows) * QueueGeometry.tileHeight + CGFloat(rows - 1) * 10 + 2 * QueueGeometry.inset
+        case .list:
+            let rows = min(8, items.count + 1)
+            return QueueGeometry.listHeader + CGFloat(rows) * QueueGeometry.rowHeight + QueueGeometry.inset + 6
+        }
+    }
+
+    /// The whole canvas: file rows, divider, then every honeycomb format row (matches HoneycombCapsuleLayout exactly).
+    var fileCanvasHeight: CGFloat {
+        let rows = choices.isEmpty ? 0 : Int(ceil(Double(choices.count) / 6.0))
+        let formats: CGFloat = rows == 0 ? 0 : 1 + 10 + CGFloat(rows) * 33 + CGFloat(rows - 1) * 7 + QueueGeometry.inset
+        return fileViewportHeight + formats
+    }
+
+    @ObservationIgnored private var resizing = false
+    @ObservationIgnored private var resizeGeneration = 0
+    @ObservationIgnored private var activeTargetHeight: CGFloat = 0
+    @ObservationIgnored private var measuredContentHeight: CGFloat = 0
+
+    /// The loaded window content reports its natural height and the window follows it.
+    func contentDidLayout(height: CGFloat) {
+        guard !items.isEmpty else { measuredContentHeight = 0; return }
+        guard abs(height - measuredContentHeight) >= 0.5 else { return }
+        let jump = abs(height - measuredContentHeight)
+        measuredContentHeight = height
+        updateWindowSize(animated: jump > 6 || resizing)
     }
 
     func add(_ urls: [URL]) {
@@ -322,13 +417,29 @@ final class Model: ObservableObject {
         if choices.isEmpty && !items.isEmpty {
             message = "No shared output format. Convert these files separately."
         }
-        for item in added where item.family == .image {
+        // Every kind gets a real preview, as in Finder: video frames, PDF pages, documents, audio artwork.
+        for item in added {
             loadThumbnail(for: item.id, url: item.url)
         }
     }
 
     private func loadThumbnail(for id: UUID, url: URL) {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        // Quick Look renders what Finder shows; 96 pt at 2x covers the 80 pt tile and the list icon.
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 96, height: 96),
+                                                   scale: scale, representationTypes: .thumbnail)
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { [weak self] rep, _ in
+            if let image = rep?.nsImage {
+                DispatchQueue.main.async { self?.update(id) { $0.thumbnail = image } }
+            } else {
+                self?.loadImageThumbnail(for: id, url: url)
+            }
+        }
+    }
+
+    /// Fallback for images Quick Look declines (and SVG on older systems).
+    private func loadImageThumbnail(for id: UUID, url: URL) {
+        thumbnailQueue.addOperation { [weak self] in
             var thumb: NSImage?
             if url.pathExtension.lowercased() == "svg" {
                 thumb = NSImage(contentsOf: url)
@@ -336,7 +447,8 @@ final class Model: ObservableObject {
                 let opts: [CFString: Any] = [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 160
+                    kCGImageSourceThumbnailMaxPixelSize: 192,
+                    kCGImageSourceShouldCacheImmediately: true
                 ]
                 if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
                     thumb = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
@@ -682,6 +794,9 @@ final class Model: ObservableObject {
     // MARK: - App Auto-Updater
 
     func checkForUpdates(interactive: Bool) {
+        #if MOTION_PREVIEW
+        if interactive { message = "This action is unavailable in the preview." }
+        #else
         if interactive { updatingStatus = "Checking for updates…"; updateWindowSize(animated: true) }
         Updater.checkForUpdates { [weak self] result in
             guard let self else { return }
@@ -700,6 +815,7 @@ final class Model: ObservableObject {
             }
             self.updateWindowSize(animated: true)
         }
+        #endif
     }
 
     func installAvailableUpdate() {
@@ -719,6 +835,8 @@ final class Model: ObservableObject {
     }
 
     func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
+        // A tile dropped back on its own window is a finished reorder, not a new file.
+        if dragID != nil { return true }
         guard !busy else { return false }
         for provider in providers {
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { value, _ in

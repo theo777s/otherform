@@ -31,15 +31,20 @@ enum DependencyManager {
             }
             return process.terminationStatus == 0
         }
-        let ff = works("ffmpeg")
-        let fp = works("ffprobe")
-        let cw = works("cwebp")
-        let dw = works("dwebp")
+        let names = ["ffmpeg", "ffprobe", "cwebp", "dwebp"]
+        var results = [Bool](repeating: false, count: names.count)
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: names.count) { index in
+            let ok = works(names[index])
+            lock.lock()
+            results[index] = ok
+            lock.unlock()
+        }
 
         return ToolStatus(
-            hasFFmpeg: ff,
-            hasFFprobe: fp,
-            hasWebP: cw && dw
+            hasFFmpeg: results[0],
+            hasFFprobe: results[1],
+            hasWebP: results[2] && results[3]
         )
     }
 }
