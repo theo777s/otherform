@@ -3,10 +3,10 @@ import Foundation
 import UniformTypeIdentifiers
 
 enum OtherformTargetFormat: String, AppEnum {
-    case png, jpg, webp, avif, heic, pdf, txt
-    case mp4, hevc, mov, gif
+    case png, jpg, webp, avif, heic, tiff, icns, pdf, txt
+    case mp4, hevc, mov, gif, sheet
     case mp3, flac, wav, m4a
-    case csv, json, xlsx, yaml, md
+    case csv, json, xlsx, yaml, md, html, rtf
 
     static var typeDisplayRepresentation: TypeDisplayRepresentation = "Output Format"
 
@@ -16,12 +16,15 @@ enum OtherformTargetFormat: String, AppEnum {
         .webp: "WebP",
         .avif: "AVIF",
         .heic: "HEIC",
+        .tiff: "TIFF",
+        .icns: "macOS Icon (.icns)",
         .pdf: "PDF",
         .txt: "Plain Text (or OCR)",
         .mp4: "MP4 (H.264)",
         .hevc: "MP4 (HEVC)",
         .mov: "MOV",
         .gif: "Animated GIF",
+        .sheet: "Contact Sheet (PNG)",
         .mp3: "MP3",
         .flac: "FLAC",
         .wav: "WAV",
@@ -30,7 +33,9 @@ enum OtherformTargetFormat: String, AppEnum {
         .json: "JSON",
         .xlsx: "Excel (.xlsx)",
         .yaml: "YAML",
-        .md: "Markdown"
+        .md: "Markdown",
+        .html: "HTML",
+        .rtf: "Rich Text (RTF)"
     ]
 }
 
@@ -62,6 +67,7 @@ struct ConvertFileIntent: AppIntent {
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("otherform-shortcut-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
 
         let ext = (file.filename as NSString).pathExtension
         let safeName = file.filename.isEmpty ? "input.\(ext.isEmpty ? "bin" : ext)" : file.filename
@@ -80,7 +86,6 @@ struct ConvertFileIntent: AppIntent {
         let resultData = try Data(contentsOf: first)
         let utType = UTType(filenameExtension: first.pathExtension) ?? .data
         let intentFile = IntentFile(data: resultData, filename: first.lastPathComponent, type: utType)
-        try? fm.removeItem(at: tempDir)
         return .result(value: intentFile)
     }
 }

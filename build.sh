@@ -10,7 +10,7 @@ python3 "$ROOT/scripts/package.py"
 resources="$APP/Contents/Resources"
 rm -f "$resources/default.metallib" "$resources/Ripple.metal"
 if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
-  xcrun -sdk macosx metal -O -mmacosx-version-min=14.0 -c "$ROOT/Sources/Ripple.metal" -o "$TMPDIR/Ripple.air"
+  xcrun -sdk macosx metal -O -mmacosx-version-min=26.0 -c "$ROOT/Sources/Ripple.metal" -o "$TMPDIR/Ripple.air"
   xcrun -sdk macosx metallib "$TMPDIR/Ripple.air" -o "$resources/default.metallib"
 else
   # LogoPulse and FormatFlow compile the bundled source on machines without a prebuilt library.
@@ -23,10 +23,13 @@ ENGINE_SRCS=(
   "$ROOT/Sources/MediaEngine.swift"
 )
 APP_SRCS=(
+  "$ROOT/Sources/OutputHistory.swift"
   "$ROOT/Sources/Updater.swift"
   "$ROOT/Sources/DependencyManager.swift"
+  "$ROOT/Sources/LinkDownloader.swift"
   "$ROOT/Sources/ShortcutsIntents.swift"
   "$ROOT/Sources/TablerIcon.swift"
+  "$ROOT/Sources/ClearPoof.swift"
   "$ROOT/Sources/AppState.swift"
   "$ROOT/Sources/FileTileView.swift"
   "$ROOT/Sources/LogoPulse.swift"
@@ -34,7 +37,7 @@ APP_SRCS=(
   "$ROOT/Sources/WindowController.swift"
   "$ROOT/Sources/App.swift"
 )
-swiftc -swift-version 5 -O -module-cache-path "$ROOT/build/module-cache" -target arm64-apple-macosx14.0 \
+swiftc -swift-version 5 -O -module-cache-path "$ROOT/build/module-cache" -target arm64-apple-macosx26.0 \
   "${ENGINE_SRCS[@]}" "${APP_SRCS[@]}" \
   -o "$APP/Contents/MacOS/Otherform"
 cp "$ROOT/Assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
@@ -47,12 +50,12 @@ fi
 if [[ -d "$ROOT/Assets/AppIcon.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
   xcrun actool "$ROOT/Assets/AppIcon.icon" \
     --compile "$APP/Contents/Resources" \
-    --platform macosx --minimum-deployment-target 14.0 \
+    --platform macosx --minimum-deployment-target 26.0 \
     --app-icon AppIcon --output-partial-info-plist "$TMPDIR/assetcatalog.plist"
   ls -lh "$APP/Contents/Resources/Assets.car"
 fi
 EXT="$APP/Contents/PlugIns/OtherformFinder.appex"
-swiftc -swift-version 5 -O -module-name OtherformFinder -module-cache-path "$ROOT/build/module-cache" -target arm64-apple-macosx14.0 \
+swiftc -swift-version 5 -O -module-name OtherformFinder -module-cache-path "$ROOT/build/module-cache" -target arm64-apple-macosx26.0 \
   "${ENGINE_SRCS[@]}" "$ROOT/Sources/FinderExtension.swift" \
   -o "$EXT/Contents/MacOS/OtherformFinder"
 /usr/bin/codesign --force --sign - --entitlements "$ROOT/Finder.entitlements" "$EXT"

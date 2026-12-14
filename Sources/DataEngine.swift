@@ -54,6 +54,35 @@ enum DataEngine {
             try writeXMLTable(rows, to: output)
         case "plist":
             try PropertyListSerialization.data(fromPropertyList: rows, format: .xml, options: 0).write(to: output)
+        case "md":
+            let width = rows.map(\.count).max() ?? 0
+            guard width > 0 else { throw OtherformError("No table to export.") }
+            guard rows.count <= 5_000_000 / width else { throw OtherformError("Table too large for Markdown.") }
+            var table = ""
+            for (index, row) in rows.enumerated() {
+                try cancellation.check()
+                table += "|"
+                for column in 0..<width {
+                    let cell = column < row.count ? row[column] : ""
+                    let text = cell.replacingOccurrences(of: "&", with: "&amp;")
+                        .replacingOccurrences(of: "<", with: "&lt;")
+                        .replacingOccurrences(of: ">", with: "&gt;")
+                        .replacingOccurrences(of: "\\", with: "\\\\")
+                        .replacingOccurrences(of: "|", with: "\\|")
+                        .replacingOccurrences(of: "`", with: "\\`")
+                        .replacingOccurrences(of: "*", with: "\\*")
+                        .replacingOccurrences(of: "_", with: "\\_")
+                        .replacingOccurrences(of: "[", with: "\\[")
+                        .replacingOccurrences(of: "]", with: "\\]")
+                        .replacingOccurrences(of: "\r\n", with: "\n")
+                        .replacingOccurrences(of: "\r", with: "\n")
+                        .replacingOccurrences(of: "\n", with: "<br>")
+                    table += " " + text + " |"
+                }
+                table += "\n"
+                if index == 0 { table += "|" + String(repeating: " --- |", count: width) + "\n" }
+            }
+            try table.write(to: output, atomically: false, encoding: .utf8)
         case "html":
             try writeHTMLTable(rows, title: input.deletingPathExtension().lastPathComponent, to: output)
         case "xlsx":

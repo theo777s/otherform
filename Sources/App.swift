@@ -119,7 +119,7 @@ enum CLI {
 
         Usage:
           otherform [convert] FILE… --to FORMAT [OPTIONS]
-          otherform merge FILE1 FILE2… [--out-dir DIR] [OPTIONS]
+          otherform merge FILE1 FILE2… [--to merge-gif|merge-tiff] [OPTIONS]
           otherform targets FILE [--json]
           otherform probe FILE [--json]
           otherform formats [--json]
@@ -129,7 +129,7 @@ enum CLI {
         Options:
           --to FORMAT        Output format (png, jpg, webp, avif, heic, pdf, txt, mp4, hevc,
                              mov, prores, gif, mp3, flac, wav, m4a, csv, json, xlsx, yaml,
-                             xml, plist, md, html, docx, merge-pdf, …)
+                             xml, plist, md, html, docx, icns, sheet, …)
           --out-dir DIR      Output directory (default: beside each input file)
           --quality 1…100    Compression quality for images/video (default: 85)
           --max-size PX      Maximum width/height in pixels
@@ -141,11 +141,18 @@ enum CLI {
           --strip-metadata   Strip EXIF, GPS, XMP, and container metadata
           --json             Emit structured JSON output (ideal for agents & scripts)
           --quiet, -q        Suppress non-error stdout
+
+        Special formats:
+          icns               macOS icon from an image
+          sheet              Contact sheet PNG of frames from a video
+          merge-pdf          Combine images and PDFs into one PDF (default for merge)
+          merge-gif          Combine images into one animated GIF
+          merge-tiff         Combine images into one multi-page TIFF
         """)
     }
 
     private static func runEngines(json: Bool) {
-        let names = ["ffmpeg", "ffprobe", "cwebp", "dwebp", "soffice"]
+        let names = ["ffmpeg", "ffprobe", "cwebp", "dwebp", "yt-dlp", "iconutil", "soffice"]
         if json {
             var tools: [String: Any] = [:]
             for name in names {
@@ -179,15 +186,23 @@ enum CLI {
                     "office": Engine.officeInputs.sorted()
                 ],
                 "outputs": Engine.formats.map { ["id": $0.id, "name": $0.name, "family": $0.family.rawValue] }
-                    + [["id": Model.mergePDFTargetID, "name": "Merge multiple images/PDFs into one PDF", "family": "PDF"]]
+                    + mergeTargets.map { ["id": $0.id, "name": $0.name, "family": $0.family] }
             ])
         } else {
             for f in Engine.formats {
                 print("\(f.id)\t\(f.family.rawValue)\t\(f.name)")
             }
-            print("\(Model.mergePDFTargetID)\tPDF\tMerge multiple images/PDFs into one PDF")
+            for m in mergeTargets {
+                print("\(m.id)\t\(m.family)\t\(m.name)")
+            }
         }
     }
+
+    private static let mergeTargets: [(id: String, name: String, family: String)] = [
+        (Model.mergePDFTargetID, "Merge multiple images/PDFs into one PDF", "PDF"),
+        (Model.mergeGIFTargetID, "Merge multiple images into one animated GIF", "Image"),
+        (Model.mergeTIFFTargetID, "Merge multiple images into one multi-page TIFF", "Image")
+    ]
 
     private static func runTargets(_ url: URL, json: Bool) {
         let fam = Engine.family(url)
@@ -308,14 +323,22 @@ enum CLI {
             throw OtherformError("Supply files and --to FORMAT; use --help for usage.")
         }
 
-        // Merge multiple images/PDFs into one PDF
-        if target == Model.mergePDFTargetID {
+        // Merge multiple images/PDFs into one PDF, multi-page TIFF, or animated GIF
+        if Model.isMergeTarget(target) {
             let t0 = Date()
             let inputURLs = paths.map { URL(fileURLWithPath: $0) }
             let inputBytes = inputURLs.reduce(Int64(0)) { sum, u in
                 sum + Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             }
-            let merged = try Engine.mergeToPDF(inputURLs, options: options)
+            let merged: URL
+            switch target {
+            case Model.mergeGIFTargetID:
+                merged = try Engine.mergeToGIF(inputURLs, options: options)
+            case Model.mergeTIFFTargetID:
+                merged = try Engine.mergeToTIFF(inputURLs, options: options)
+            default:
+                merged = try Engine.mergeToPDF(inputURLs, options: options)
+            }
             let outBytes = Int64((try? merged.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             if json {

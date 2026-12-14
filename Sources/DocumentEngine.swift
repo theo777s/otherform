@@ -119,6 +119,10 @@ enum DocumentEngine {
     }
 
     static func saveImage(_ image: CGImage, to url: URL, target: String, options: Options, workspace: URL? = nil, cancellation: Cancellation = Cancellation()) throws {
+        if target == "icns", let iconutil = Engine.tool("iconutil"), let workspace {
+            try saveICNS(image, to: url, iconutil: iconutil, workspace: workspace, cancellation: cancellation)
+            return
+        }
         if target == "webp", let cwebp = Engine.tool("cwebp"), let workspace {
             let intermediate = workspace.appendingPathComponent("webp-src-\(UUID().uuidString).png")
             defer { try? FileManager.default.removeItem(at: intermediate) }
@@ -201,6 +205,65 @@ enum DocumentEngine {
         if !CGImageDestinationFinalize(dest) {
             throw OtherformError("The image encoder could not finish writing the output.")
         }
+    }
+
+    private static func saveICNS(_ image: CGImage, to url: URL, iconutil: URL, workspace: URL, cancellation: Cancellation) throws {
+        let longest = max(image.width, image.height)
+        guard longest >= 16 else {
+            throw OtherformError("Image is too small to create a macOS icon.")
+        }
+        let maxEdge = min(1024, max(256, longest * 2))
+        let specs: [(name: String, px: Int)] = [
+            ("icon_16x16.png", 16),
+            ("icon_16x16@2x.png", 32),
+            ("icon_32x32.png", 32),
+            ("icon_32x32@2x.png", 64),
+            ("icon_128x128.png", 128),
+            ("icon_128x128@2x.png", 256),
+            ("icon_256x256.png", 256),
+            ("icon_256x256@2x.png", 512),
+            ("icon_512x512.png", 512),
+            ("icon_512x512@2x.png", 1024)
+        ]
+        let iconset = workspace.appendingPathComponent("AppIcon-\(UUID().uuidString).iconset", isDirectory: true)
+        try FileManager.default.createDirectory(at: iconset, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: iconset) }
+
+        var written = 0
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        for spec in specs where spec.px <= maxEdge {
+            try cancellation.check()
+            guard let ctx = CGContext(
+                data: nil,
+                width: spec.px,
+                height: spec.px,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: srgb,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                throw OtherformError("Cannot allocate icon canvas.")
+            }
+            let ratio = min(Double(spec.px) / Double(image.width), Double(spec.px) / Double(image.height))
+            let w = Double(image.width) * ratio
+            let h = Double(image.height) * ratio
+            ctx.interpolationQuality = .high
+            ctx.draw(image, in: CGRect(x: (Double(spec.px) - w) / 2, y: (Double(spec.px) - h) / 2, width: w, height: h))
+            guard let rendered = ctx.makeImage() else { continue }
+            let destURL = iconset.appendingPathComponent(spec.name)
+            guard let dest = CGImageDestinationCreateWithURL(destURL as CFURL, "public.png" as CFString, 1, nil) else {
+                throw OtherformError("Could not create PNG for iconset.")
+            }
+            CGImageDestinationAddImage(dest, rendered, nil)
+            guard CGImageDestinationFinalize(dest) else {
+                throw OtherformError("Could not write PNG for iconset.")
+            }
+            written += 1
+        }
+        guard written > 0 else {
+            throw OtherformError("Could not generate any icon sizes.")
+        }
+        try Engine.run(iconutil, ["-c", "icns", iconset.path, "-o", url.path], workspace: workspace, cancellation: cancellation)
     }
 
     static func convertImage(_ input: URL, to target: String, options: Options, workspace: URL, cancellation: Cancellation, output: URL) throws {
@@ -333,6 +396,146 @@ enum DocumentEngine {
         context.closePDF()
     }
 
+    static func mergeToGIF(
+        _ inputs: [URL],
+        options: Options,
+        workspace: URL,
+        cancellation: Cancellation,
+        output: URL,
+        progress: @escaping (Double) -> Void
+    ) throws {
+        let total = inputs.count
+        guard total >= 2 else { throw OtherformError("Select at least two images to create an animated GIF.") }
+        var frameOptions = options
+        if frameOptions.maxDimension <= 0 { frameOptions.maxDimension = 1280 }
+
+        guard let dest = CGImageDestinationCreateWithURL(output as CFURL, "com.compuserve.gif" as CFString, total, nil) else {
+            throw OtherformError("Could not create animated GIF.")
+        }
+        let fileProps: [CFString: Any] = [
+            kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]
+        ]
+        CGImageDestinationSetProperties(dest, fileProps as CFDictionary)
+        let frameProps: [CFString: Any] = [
+            kCGImagePropertyGIFDictionary: [
+                kCGImagePropertyGIFDelayTime: 0.5,
+                kCGImagePropertyGIFUnclampedDelayTime: 0.5
+            ]
+        ]
+
+        var canvasW = 0
+        var canvasH = 0
+        for (index, url) in inputs.enumerated() {
+            try cancellation.check()
+            guard Engine.family(url) == .image else {
+                throw OtherformError("Only images can be combined into an animated GIF.")
+            }
+            try autoreleasepool {
+                let decoded = try decodeImage(url, options: frameOptions, workspace: workspace, cancellation: cancellation)
+                if canvasW == 0 || canvasH == 0 {
+                    canvasW = decoded.width
+                    canvasH = decoded.height
+                }
+                let frame: CGImage
+                if decoded.width == canvasW && decoded.height == canvasH {
+                    frame = decoded
+                } else {
+                    guard let ctx = CGContext(
+                        data: nil,
+                        width: canvasW,
+                        height: canvasH,
+                        bitsPerComponent: 8,
+                        bytesPerRow: 0,
+                        space: CGColorSpaceCreateDeviceRGB(),
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                    ) else {
+                        throw OtherformError("Could not allocate GIF frame canvas.")
+                    }
+                    let ratio = min(Double(canvasW) / Double(decoded.width), Double(canvasH) / Double(decoded.height))
+                    let w = Double(decoded.width) * ratio
+                    let h = Double(decoded.height) * ratio
+                    ctx.interpolationQuality = .high
+                    ctx.draw(decoded, in: CGRect(x: (Double(canvasW) - w) / 2, y: (Double(canvasH) - h) / 2, width: w, height: h))
+                    frame = ctx.makeImage() ?? decoded
+                }
+                CGImageDestinationAddImage(dest, frame, frameProps as CFDictionary)
+            }
+            progress(Double(index + 1) / Double(total) * 0.95)
+        }
+        guard CGImageDestinationFinalize(dest) else {
+            throw OtherformError("The GIF encoder could not finish writing the output.")
+        }
+    }
+
+    static func mergeToTIFF(
+        _ inputs: [URL],
+        options: Options,
+        workspace: URL,
+        cancellation: Cancellation,
+        output: URL,
+        progress: @escaping (Double) -> Void
+    ) throws -> Int {
+        var totalFrames = 0
+        for url in inputs {
+            let fam = Engine.family(url)
+            if fam == .pdf {
+                guard let cgDoc = CGPDFDocument(url as CFURL), cgDoc.isUnlocked, cgDoc.numberOfPages > 0 else {
+                    throw OtherformError("Cannot open PDF \(url.lastPathComponent).")
+                }
+                totalFrames += cgDoc.numberOfPages
+            } else if fam == .image {
+                totalFrames += 1
+            } else {
+                throw OtherformError("Only images and PDFs can be merged into a multi-page TIFF.")
+            }
+        }
+        guard totalFrames >= 2,
+              let dest = CGImageDestinationCreateWithURL(output as CFURL, "public.tiff" as CFString, totalFrames, nil) else {
+            throw OtherformError("Cannot create multi-page TIFF.")
+        }
+        let lzw: [CFString: Any] = [
+            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 5]
+        ]
+        let pdfProps: [CFString: Any] = [
+            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 5],
+            kCGImagePropertyDPIWidth: options.dpi,
+            kCGImagePropertyDPIHeight: options.dpi
+        ]
+        var written = 0
+        for url in inputs {
+            try cancellation.check()
+            let fam = Engine.family(url)
+            if fam == .pdf {
+                guard let cgDoc = CGPDFDocument(url as CFURL), cgDoc.isUnlocked, cgDoc.numberOfPages > 0 else {
+                    throw OtherformError("Cannot open PDF \(url.lastPathComponent).")
+                }
+                for p in 1...cgDoc.numberOfPages {
+                    try cancellation.check()
+                    try autoreleasepool {
+                        guard let page = cgDoc.page(at: p) else {
+                            throw OtherformError("Could not read PDF page \(p) of \(url.lastPathComponent).")
+                        }
+                        let rendered = try renderCGPDFPage(page, dpi: options.dpi)
+                        CGImageDestinationAddImage(dest, rendered, pdfProps as CFDictionary)
+                    }
+                    written += 1
+                    progress(Double(written) / Double(totalFrames) * 0.95)
+                }
+            } else {
+                try autoreleasepool {
+                    let img = try decodeImage(url, options: options, workspace: workspace, cancellation: cancellation)
+                    CGImageDestinationAddImage(dest, img, lzw as CFDictionary)
+                }
+                written += 1
+                progress(Double(written) / Double(totalFrames) * 0.95)
+            }
+        }
+        guard CGImageDestinationFinalize(dest) else {
+            throw OtherformError("Could not finish writing the multi-page TIFF.")
+        }
+        return written
+    }
+
     // MARK: - Vision Neural Engine OCR (100% Local, Normalized sRGB, Crash-Proof)
 
     private static func normalizeForOCR(_ image: CGImage) throws -> CGImage {
@@ -389,35 +592,71 @@ enum DocumentEngine {
         }
         let pageCount = cgDoc.numberOfPages
 
-        if target == "txt" {
-            let out = workspace.appendingPathComponent("converted.txt")
-            if let pdf = PDFDocument(url: input),
-               let text = pdf.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !text.isEmpty {
-                try (pdf.string ?? text).write(to: out, atomically: false, encoding: .utf8)
-                return [(out, "")]
-            }
-            // Scanned PDF fallback: Apple Vision OCR page-by-page
+        if ["txt", "md", "html", "rtf"].contains(target) {
             let end = options.lastPage == 0 ? pageCount : min(options.lastPage, pageCount)
             guard options.firstPage > 0, end >= options.firstPage else {
                 throw OtherformError("PDF page range must lie within 1–\(pageCount).")
             }
+            let pdf = PDFDocument(url: input)
             var pageTexts: [String] = []
+            let combinedAttributed = NSMutableAttributedString()
+            let totalPages = Double(end - options.firstPage + 1)
             for n in options.firstPage...end {
                 try cancellation.check()
-                try autoreleasepool {
-                    guard let page = cgDoc.page(at: n) else { return }
-                    let rendered = try renderCGPDFPage(page, dpi: max(options.dpi, 150))
-                    let text = try recognizeText(in: rendered, cancellation: cancellation)
-                    if !text.isEmpty { pageTexts.append(text) }
+                let page = pdf?.page(at: n - 1)
+                let extracted = page?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !extracted.isEmpty {
+                    pageTexts.append(extracted)
+                    if let attr = page?.attributedString,
+                       !attr.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if combinedAttributed.length > 0 {
+                            combinedAttributed.append(NSAttributedString(string: "\n\n"))
+                        }
+                        combinedAttributed.append(attr)
+                    } else {
+                        if combinedAttributed.length > 0 {
+                            combinedAttributed.append(NSAttributedString(string: "\n\n"))
+                        }
+                        combinedAttributed.append(NSAttributedString(string: extracted, attributes: [.font: NSFont.systemFont(ofSize: 12)]))
+                    }
+                } else {
+                    // Per-page Apple Vision OCR fallback so mixed searchable + scanned PDFs keep every page in order.
+                    try autoreleasepool {
+                        guard let cgPage = cgDoc.page(at: n) else { return }
+                        let rendered = try renderCGPDFPage(cgPage, dpi: max(options.dpi, 150))
+                        let text = try recognizeText(in: rendered, cancellation: cancellation)
+                        if !text.isEmpty {
+                            pageTexts.append(text)
+                            if combinedAttributed.length > 0 {
+                                combinedAttributed.append(NSAttributedString(string: "\n\n"))
+                            }
+                            combinedAttributed.append(NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 12)]))
+                        }
+                    }
                 }
-                progress(Double(n - options.firstPage + 1) / Double(end - options.firstPage + 1) * 0.95)
+                progress(Double(n - options.firstPage + 1) / totalPages * 0.95)
             }
-            let combined = pageTexts.joined(separator: "\n\n")
-            guard !combined.isEmpty else {
+            guard !pageTexts.isEmpty else {
                 throw OtherformError("No extractable or OCR-readable text was found in this PDF.")
             }
-            try combined.write(to: out, atomically: false, encoding: .utf8)
+            let out = workspace.appendingPathComponent("converted." + target)
+            switch target {
+            case "txt":
+                try pageTexts.joined(separator: "\n\n").write(to: out, atomically: false, encoding: .utf8)
+            case "md":
+                let md = pageTexts.joined(separator: "\n\n---\n\n")
+                try md.write(to: out, atomically: false, encoding: .utf8)
+            case "html":
+                let md = pageTexts.joined(separator: "\n\n---\n\n")
+                let html = markdownToHTML(md, title: input.deletingPathExtension().lastPathComponent)
+                try html.write(to: out, atomically: false, encoding: .utf8)
+            case "rtf":
+                let range = NSRange(location: 0, length: combinedAttributed.length)
+                let data = try combinedAttributed.data(from: range, documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+                try data.write(to: out)
+            default:
+                break
+            }
             return [(out, "")]
         }
 

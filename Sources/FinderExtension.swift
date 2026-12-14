@@ -27,15 +27,15 @@ import FinderSync
             urls.allSatisfy { url in
                 switch Engine.family(url) {
                 case .image:
-                    return ["png", "jpg", "webp", "heic", "tiff", "bmp", "gif", "ico", "pdf", "txt"].contains(format.id)
+                    return ["png", "jpg", "webp", "avif", "heic", "tiff", "bmp", "gif", "ico", "icns", "pdf", "txt"].contains(format.id)
                 case .video:
-                    return format.family == .video || format.family == .audio || ["gif", "png", "jpg"].contains(format.id)
+                    return format.family == .video || format.family == .audio || ["gif", "png", "jpg", "sheet"].contains(format.id)
                 case .audio:
                     return format.family == .audio || ["mp4", "mov", "mkv", "webm", "png", "jpg", "pdf"].contains(format.id)
                 case .pdf:
-                    return ["png", "jpg", "webp", "tiff", "txt"].contains(format.id)
+                    return ["png", "jpg", "webp", "tiff", "txt", "md", "html", "rtf"].contains(format.id)
                 case .table:
-                    return ["csv", "tsv", "json", "yaml", "xml", "plist", "xlsx", "html"].contains(format.id)
+                    return ["csv", "tsv", "json", "yaml", "xml", "plist", "xlsx", "md", "html"].contains(format.id)
                 case .subtitle:
                     return format.family == .subtitle || format.id == "txt"
                 case .document:

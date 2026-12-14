@@ -114,6 +114,7 @@ struct FileTile: View {
     @State fileprivate var showingError = false
     @State private var glintStart: Double? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.colorScheme) private var scheme
 
@@ -138,7 +139,39 @@ struct FileTile: View {
 
     @ViewBuilder
     var body: some View {
-        if row { rowContent } else { tileContent }
+        Group {
+            if row { rowContent } else { tileContent }
+        }
+        .overlay(alignment: row ? .trailing : .topLeading) {
+            if !busy && !isFloatingPreview && !isDraggedPlaceholder && !item.history.batches.isEmpty {
+                Menu {
+                    Button("Original · " + item.name) { model.selectVersion(0, for: item.id) }
+                    Divider()
+                    ForEach(item.history.batches.indices.reversed(), id: \.self) { index in
+                        let batch = item.history.batches[index]
+                        Button(batch.files.count == 1 ? batch.files[0].lastPathComponent : "\(batch.files.count) files · " + batch.files[0].lastPathComponent) {
+                            model.selectVersion(index + 1, for: item.id)
+                        }
+                    }
+                } label: {
+                    Text("\(item.history.selection + 1)/\(item.history.batches.count + 1)")
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .padding(.horizontal, 5).frame(height: 17)
+                        .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
+                        .overlay(Capsule().strokeBorder(.primary.opacity(0.16), lineWidth: 0.75))
+                        .frame(minHeight: 24)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .padding(.trailing, row ? 36 : 0)
+                .padding(.leading, row ? 0 : 3)
+                .accessibilityLabel("Versions of " + item.name)
+                .accessibilityValue(item.displayURL.lastPathComponent)
+                .accessibilityHint("Choose the preferred source in Settings.")
+            }
+        }
+        .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0), value: item.displayURL)
     }
 
     /// Opens the error popover; the drag surface calls it for clicks on the badge.
@@ -155,13 +188,38 @@ struct FileTile: View {
         return CGPoint(x: size.width / 2 + box / 2 - 12, y: top + box - 8)
     }
 
+    private var displayTitle: String {
+        item.isPendingLink ? item.name : item.displayURL.lastPathComponent
+    }
+
+    private var displayTooltip: String {
+        item.isPendingLink ? (item.sourceURL?.absoluteString ?? item.name) : item.displayURL.path
+    }
+
     private var tileContent: some View {
         let fitted = fittedThumbnailSize
-        let thumbTopOffset = 8 + (QueueGeometry.thumbnail - fitted.height) / 2
 
         return ZStack {
             VStack(spacing: 7) {
                 thumbnailArtwork
+                    .id(item.displayURL)
+                    .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.94)))
+                    .background {
+                        ForEach((1..<3).reversed(), id: \.self) { depth in
+                            if depth <= item.history.selection {
+                                let index = item.history.selection - depth
+                                Image(nsImage: item.preview(for: index) ?? item.originalThumbnail ?? item.icon)
+                                    .resizable().scaledToFit()
+                                    .frame(width: fitted.width, height: fitted.height)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .scaleEffect(1 - CGFloat(depth) * 0.06)
+                                    .offset(x: -CGFloat(depth) * 6, y: -CGFloat(depth) * 4)
+                                    .blur(radius: reduceMotion || reduceTransparency || contrast == .increased ? 0 : CGFloat(depth) * 0.65)
+                                    .opacity(depth == 1 ? 0.65 : 0.35)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                    }
                     .frame(width: QueueGeometry.thumbnail, height: QueueGeometry.thumbnail)
                     .scaleEffect(!isFloatingPreview && hovered && !busy && !reduceMotion ? 1.035 : 1)
                     .offset(y: !isFloatingPreview && hovered && !busy && !reduceMotion ? -1.5 : 0)
@@ -171,7 +229,7 @@ struct FileTile: View {
 
                 VStack(spacing: 2) {
                     // Finder marks the selected name, not the artwork: no card or plate behind the file.
-                    Text(item.name)
+                    Text(displayTitle)
                         .font(.system(size: 11.5, weight: .medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -183,13 +241,6 @@ struct FileTile: View {
                                 .fill(QueueGeometry.selection)
                                 .opacity(selected ? 1 : 0)
                         }
-                        .help(
-                            item.state == .done
-                                ? (item.outputExists
-                                    ? "\(item.name) — Drag out to share, or press Space to Quick Look"
-                                    : "\(item.name) — Output moved or deleted")
-                                : item.url.path
-                        )
 
                     // Constant 14pt slot prevents vertical layout shift between ready, converting, and done.
                     Group {
@@ -225,6 +276,7 @@ struct FileTile: View {
             }
             .frame(maxWidth: .infinity)
             .frame(height: QueueGeometry.tileHeight)
+            .clearHoldJiggle(progress: isFloatingPreview ? 0 : model.clearHoldProgress, seed: item.id.hashValue, reduceMotion: reduceMotion)
             .opacity(isDraggedPlaceholder ? 0 : (isSystemDragPlaceholder ? 0.28 : 1))
             .transaction { if isDraggedPlaceholder { $0.animation = nil } }
 
@@ -238,56 +290,23 @@ struct FileTile: View {
         .contentShape(QueueGeometry.tile)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selected)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovered)
-        // Hover actions sit right on the fitted artwork's top-right corner, never floating in empty air.
-        .overlay(alignment: .top) {
-            if !isFloatingPreview && !isDraggedPlaceholder {
-                HStack(spacing: 3) {
-                    if !item.outputs.isEmpty && item.outputExists {
-                        Button(action: onReveal) {
-                            TablerIcon(glyph: .folder, size: 11.5, strokeWidth: 2.0)
-                                .frame(width: 20, height: 20)
-                                .background(
-                                    Circle()
-                                        .fill(.ultraThinMaterial)
-                                        .overlay {
-                                            Circle().strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.75)
-                                        }
-                                        .shadow(color: .black.opacity(0.14), radius: 2, y: 1)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.primary)
-                        .accessibilityLabel("Show in Finder")
-                        .help("Show in Finder")
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.88)))
+        // Keep the controls clear of the version menu, regardless of the artwork's aspect ratio.
+        .overlay(alignment: .topTrailing) {
+            if !busy && !isFloatingPreview && !isDraggedPlaceholder {
+                HStack(spacing: 8) {
+                    if !item.outputs.isEmpty {
+                        tileAction(.folderFilled, label: "Show in Finder", action: onReveal)
                     }
-
-                    if !busy && (hovered || item.state != .ready) {
-                        Button(action: remove) {
-                            TablerIcon(glyph: .x, size: 10, strokeWidth: 2.3)
-                                .frame(width: 20, height: 20)
-                                .background(
-                                    Circle()
-                                        .fill(.ultraThinMaterial)
-                                        .overlay {
-                                            Circle().strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.75)
-                                        }
-                                        .shadow(color: .black.opacity(0.14), radius: 2, y: 1)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.primary.opacity(0.78))
-                        .accessibilityLabel("Remove \(item.name)")
-                        .help("Remove file")
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.88)))
-                    }
+                    tileAction(.x, label: "Remove from list", action: remove)
                 }
-                .frame(width: min(QueueGeometry.thumbnail + 22, max(54, fitted.width + 14)), alignment: .trailing)
-                .padding(.top, max(1, thumbTopOffset - 6))
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovered)
+                .padding(.trailing, 2)
+                .opacity(hovered ? 1 : 0)
+                .allowsHitTesting(hovered)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
             }
         }
         .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: item.state)
+        .onChange(of: item.history.selection) { if item.state != .done || item.history.selection != item.history.batches.count { glintStart = nil } }
         .onChange(of: item.state) { old, new in
             if old == .converting && new == .done && !reduceMotion && Self.hasMetalLibrary {
                 glintStart = CACurrentMediaTime()
@@ -301,10 +320,23 @@ struct FileTile: View {
         .onHover { isHovering in
             guard !isFloatingPreview else { return }
             hovered = isHovering
-            if isHovering && item.state == .done {
+            if isHovering && !item.history.batches.isEmpty {
                 onVerify()
             }
         }
+    }
+
+    private func tileAction(_ glyph: TablerGlyph, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            TablerIcon(glyph: glyph, size: glyph == .x ? 16 : 17, strokeWidth: 3.5)
+                .frame(width: 26, height: 26)
+                .background(Circle().fill(Color(nsColor: .controlBackgroundColor))
+                    .shadow(color: .black.opacity(0.22), radius: 3, y: 1))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.primary)
+        .accessibilityLabel(label)
     }
 
     @ViewBuilder
@@ -324,6 +356,23 @@ struct FileTile: View {
                     .shadow(color: .black.opacity(0.16), radius: 2.5, y: 1)
                     .overlay(alignment: .bottomTrailing) { statusBadge.offset(x: 6, y: 6) }
                     .transition(.opacity)
+            } else if item.isPendingLink {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.primary.opacity(scheme == .dark ? 0.08 : 0.05))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                        }
+                    if item.isLoadingMetadata {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        TablerIcon(glyph: .arrowDownCircle, size: 22, strokeWidth: 1.75)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: 68, height: 68)
+                .overlay(alignment: .bottomTrailing) { statusBadge.offset(x: 4, y: 4) }
             } else {
                 Image(nsImage: item.icon)
                     .resizable()
@@ -352,24 +401,12 @@ struct FileTile: View {
     @ViewBuilder
     private var statusBadge: some View {
         if item.state == .done {
-            if item.outputExists {
-                ZStack {
-                    Circle().fill(Color.green).frame(width: 20, height: 20)
-                        .overlay { Circle().strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5) }
-                    TablerIcon(glyph: .check, size: 11, strokeWidth: 2.7).foregroundStyle(.white)
-                }
-                .transition(reduceMotion ? .opacity : .scale(scale: 0.82).combined(with: .opacity))
-                .accessibilityLabel("Converted")
-            } else {
-                ZStack {
-                    Circle().fill(Color(nsColor: .windowBackgroundColor).opacity(0.92)).frame(width: 20, height: 20)
-                        .overlay {
-                            Circle().strokeBorder(Color.secondary.opacity(0.65), style: StrokeStyle(lineWidth: 1.15, dash: [2.2, 2.2]))
-                        }
-                    TablerIcon(glyph: .help, size: 11, strokeWidth: 2.3).foregroundStyle(.secondary)
-                }
-                .transition(reduceMotion ? .opacity : .scale(scale: 0.82).combined(with: .opacity))
-                .accessibilityLabel("Output moved or deleted")
+            if !item.outputs.isEmpty && (!hovered || busy) {
+                TablerIcon(glyph: .check, size: 17, strokeWidth: 3.4)
+                    .foregroundStyle(Color.green)
+                    .shadow(color: .black.opacity(scheme == .dark ? 0.55 : 0.22), radius: 2, y: 1)
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.82).combined(with: .opacity))
+                    .accessibilityLabel("Converted")
             }
         } else if item.state == .failed || item.state == .cancelled {
             Button { showingError = true } label: {
@@ -381,7 +418,6 @@ struct FileTile: View {
                 }
             }
             .buttonStyle(.plain)
-            .help(item.state == .failed ? "Show error" : "Cancelled")
             .accessibilityLabel(item.state == .failed ? "Show error" : "Cancelled")
             .popover(isPresented: $showingError) {
                 ErrorPopover(message: item.error ?? item.state.rawValue, busy: busy) {
@@ -396,9 +432,7 @@ struct FileTile: View {
     var subtitleText: String {
         switch item.state {
         case .done:
-            if !item.outputExists {
-                return "Moved or deleted"
-            }
+            if item.outputs.isEmpty { return "Original" }
             if let delta = item.sizeDeltaInfo {
                 return delta.text
             }
@@ -409,7 +443,11 @@ struct FileTile: View {
         case .failed: return "Failed"
         case .cancelled: return "Cancelled"
         case .converting: return "\(Int(item.progress * 100))%"
-        case .ready: return "\(item.ext) · \(item.fileSizeText)"
+        case .ready:
+            if item.isPendingLink {
+                return item.isLoadingMetadata ? "Fetching info…" : "\(item.linkHost ?? "Link") · Link"
+            }
+            return "\(item.ext) · \(item.fileSizeText)"
         }
     }
 
@@ -417,7 +455,6 @@ struct FileTile: View {
         switch item.state {
         case .failed: return .red
         case .done:
-            if !item.outputExists { return .orange }
             if let delta = item.sizeDeltaInfo, delta.smaller { return .green }
             return .secondary
         default: return .secondary
@@ -440,7 +477,8 @@ enum ListColumns {
 extension FileTile {
     /// Finder's Kind column: "MPEG-4 movie", "PNG image".
     var kindText: String {
-        UTType(filenameExtension: item.ext.lowercased())?.localizedDescription ?? item.ext
+        if item.isPendingLink { return item.linkHost ?? "Web link" }
+        return UTType(filenameExtension: item.displayURL.pathExtension.lowercased())?.localizedDescription ?? item.ext
     }
 
     var rowContent: some View {
@@ -450,11 +488,10 @@ extension FileTile {
             HStack(spacing: 0) {
                 HStack(spacing: 7) {
                     rowIcon
-                    Text(item.name)
+                    Text(displayTitle)
                         .foregroundStyle(ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .help(item.url.path)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -464,13 +501,13 @@ extension FileTile {
                     .truncationMode(.tail)
                     .frame(width: ListColumns.kind, alignment: .leading)
                     .padding(.leading, ListColumns.gap)
-                    .help(kindText)
-                Text(item.fileSizeText)
+                Text(item.displaySize)
                     .foregroundStyle(quiet)
                     .monospacedDigit()
                     .lineLimit(1)
                     .frame(width: ListColumns.size, alignment: .trailing)
                 resultCell(quiet: quiet)
+                    .padding(.trailing, item.history.batches.isEmpty || busy ? 0 : 38)
                     .frame(width: ListColumns.result, alignment: .leading)
                     .padding(.leading, ListColumns.gap)
                 Color.clear.frame(width: ListColumns.trailing)
@@ -491,6 +528,7 @@ extension FileTile {
                         }
                 }
             }
+            .clearHoldJiggle(progress: isFloatingPreview ? 0 : model.clearHoldProgress, seed: item.id.hashValue, reduceMotion: reduceMotion)
             .opacity(isDraggedPlaceholder ? 0 : (isSystemDragPlaceholder ? 0.28 : 1))
             .transaction { if isDraggedPlaceholder { $0.animation = nil } }
 
@@ -513,17 +551,15 @@ extension FileTile {
                         .buttonStyle(.plain)
                         .foregroundStyle(selected ? Color.white : (item.state == .failed ? Color.red : Color.secondary))
                         .accessibilityLabel("Show error")
-                        .help("Show error")
                     } else if !busy && hovered {
                         Button(action: remove) {
-                            TablerIcon(glyph: .x, size: 10.5, strokeWidth: 2.3)
+                            TablerIcon(glyph: .x, size: 15, strokeWidth: 3.5)
                                 .frame(width: 22, height: 22)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(quiet)
                         .accessibilityLabel("Remove \(item.name)")
-                        .help("Remove file")
                         .transition(.opacity)
                     }
                 }
@@ -536,8 +572,9 @@ extension FileTile {
         .onHover {
             guard !isFloatingPreview else { return }
             hovered = $0
+            if $0 && !item.history.batches.isEmpty { onVerify() }
         }
-        .animation(.easeOut(duration: 0.12), value: hovered)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
     }
 
     @ViewBuilder
@@ -549,6 +586,9 @@ extension FileTile {
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: 2.5, style: .continuous))
+            } else if item.isPendingLink {
+                TablerIcon(glyph: .arrowDownCircle, size: 13, strokeWidth: 1.85)
+                    .foregroundStyle(selected ? Color.white : Color.secondary)
             } else {
                 Image(nsImage: item.icon)
                     .resizable()
@@ -580,14 +620,13 @@ extension FileTile {
                     .frame(width: 32, alignment: .trailing)
             }
         case .ready:
-            Text("Ready").foregroundStyle(quiet)
+            Text(item.isPendingLink ? (item.isLoadingMetadata ? "Fetching…" : "Link") : "Ready").foregroundStyle(quiet)
         default:
-            Text(subtitleText)
+            Text(item.state == .done ? item.percentageChange ?? subtitleText : subtitleText)
                 .monospacedDigit()
                 .foregroundStyle(selected ? Color.white : subtitleColor)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .help(item.outputs.first?.path ?? "")
         }
     }
 }
@@ -661,7 +700,6 @@ struct AddMoreTile: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovered)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: disabled)
         .accessibilityLabel("Add more files")
-        .help("Add files (⌘O)")
     }
 }
 
@@ -688,7 +726,6 @@ struct AddFilesRow: View {
         .disabled(disabled)
         .opacity(disabled ? 0.4 : 1)
         .onHover { hovered = $0 }
-        .help("Add files (⌘O)")
     }
 }
 
@@ -714,7 +751,7 @@ private struct TileInteraction: NSViewRepresentable {
 
     func updateNSView(_ view: Surface, context: Context) {
         view.tile = tile
-        view.toolTip = tile.model.items.count > 1 ? "Drag to reorder or right-click for actions" : "Right-click for actions"
+        view.toolTip = nil
         if let scroll = view.enclosingScrollView {
             tile.model.queueScrollView = scroll
         }
@@ -784,7 +821,7 @@ private struct TileInteraction: NSViewRepresentable {
             originWindow = event.locationInWindow
             lastDragWindowPoint = event.locationInWindow
             tile.onSelect()
-            if event.clickCount == 2 { tile.onQuickLook() }
+            if event.clickCount == 2 && !tile.item.isPendingLink { tile.onQuickLook() }
         }
 
         private func pickUp(startWindowPoint: NSPoint) {
@@ -902,17 +939,25 @@ private struct TileInteraction: NSViewRepresentable {
             }
 
             let contentPoint = content.convert(point, from: nil)
-            let exportedURL = tile.item.outputs.first(where: { FileManager.default.fileExists(atPath: $0.path) })
+            let hasHistory = !tile.item.history.batches.isEmpty
 
             // Single converted file: drag straight out to Finder.
-            if tile.model.items.count == 1, let url = exportedURL {
+            if hasHistory && tile.model.items.count == 1 {
+                guard let url = tile.model.resolvedActionURLs(for: tile.item.id).first else {
+                    endMove(animated: false)
+                    return
+                }
                 endMove(animated: false)
                 startFinderDrag(url: url, event: event, point: point)
                 return
             }
 
-            // Multi-file converted drag-out: only hand off to Finder once pulled clearly past the window edge.
-            if let url = exportedURL, !content.bounds.insetBy(dx: -26, dy: -26).contains(contentPoint) {
+            // Multi-file converted drag-out: only resolve and hand off to Finder once pulled clearly past the window edge.
+            if hasHistory && !content.bounds.insetBy(dx: -26, dy: -26).contains(contentPoint) {
+                guard let url = tile.model.resolvedActionURLs(for: tile.item.id).first else {
+                    endMove(animated: false)
+                    return
+                }
                 endMove(animated: false)
                 startFinderDrag(url: url, event: event, point: point)
                 return
@@ -1017,13 +1062,13 @@ private struct TileInteraction: NSViewRepresentable {
 
         private func beginSystemDrag(_ event: NSEvent) {
             guard !systemDragging else { return }
+            guard let file = tile.model.resolvedActionURLs(for: tile.item.id).first else { return }
             let image = snapshot() ?? (tile.item.thumbnail ?? tile.item.icon)
             if tile.model.items.count > 1 {
                 tile.model.dragID = tile.item.id
                 moving = true
             }
             systemDragging = true
-            let file = tile.item.outputs.first(where: { FileManager.default.fileExists(atPath: $0.path) }) ?? tile.item.url
             let item = NSDraggingItem(pasteboardWriter: file as NSURL)
             item.setDraggingFrame(bounds, contents: image)
             let session = beginDraggingSession(with: [item], event: event, source: self)
@@ -1073,6 +1118,30 @@ private struct TileInteraction: NSViewRepresentable {
             context == .outsideApplication ? .copy : (systemDragging ? .move : [])
         }
 
+        private var horizontalTravel: CGFloat = 0
+        private var stepped = false
+        private var lastScrollTime: CFTimeInterval = 0
+
+        override func scrollWheel(with event: NSEvent) {
+            guard !tile.model.busy, !tile.item.history.batches.isEmpty,
+                  abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) else {
+                super.scrollWheel(with: event)
+                return
+            }
+            guard event.momentumPhase.isEmpty else { return }
+            let now = CACurrentMediaTime()
+            if event.phase.contains(.began) || (event.phase.isEmpty && now - lastScrollTime > 0.35) {
+                horizontalTravel = 0
+                stepped = false
+            }
+            lastScrollTime = now
+            horizontalTravel += event.scrollingDeltaX
+            guard !stepped, !event.hasPreciseScrollingDeltas || abs(horizontalTravel) > 24 else { return }
+            stepped = true
+            let next = tile.item.history.selection + (horizontalTravel > 0 ? -1 : 1)
+            tile.model.selectVersion(next, for: tile.item.id)
+        }
+
         override func rightMouseDown(with event: NSEvent) {
             originWindow = nil
             tile.onSelect()
@@ -1084,17 +1153,51 @@ private struct TileInteraction: NSViewRepresentable {
                 item.tag = actions.count
                 actions.append(action)
             }
+            let model = tile.model, id = tile.item.id
+            if tile.item.isPendingLink {
+                if let sourceURL = tile.item.sourceURL {
+                    add("Open Link in Browser") { NSWorkspace.shared.open(sourceURL) }
+                }
+                if tile.item.state == .failed || tile.item.state == .cancelled, tile.item.error != nil {
+                    let tile = self.tile!
+                    add("Show Error") { tile.showError() }
+                }
+                if !model.busy {
+                    if tile.item.state == .failed || tile.item.state == .cancelled {
+                        add("Retry", tile.retry)
+                    }
+                    if model.items.count > 1, let index = model.items.firstIndex(where: { $0.id == id }) {
+                        menu.addItem(.separator())
+                        for (title, next) in [("Move Earlier", index - 1), ("Move Later", index + 1)] where model.items.indices.contains(next) {
+                            let destination = model.items[next].id
+                            add(title) {
+                                withAnimation(self.reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.0)) {
+                                    model.reorder(id, to: destination)
+                                }
+                            }
+                        }
+                    }
+                    menu.addItem(.separator())
+                    add("Remove", tile.remove)
+                }
+                NSMenu.popUpContextMenu(menu, with: event, for: self)
+                actions.removeAll()
+                return
+            }
             add("Quick Look", tile.onQuickLook)
             if tile.item.state == .failed || tile.item.state == .cancelled, tile.item.error != nil {
                 let tile = self.tile!
                 add("Show Error") { tile.showError() }
             }
-            let model = tile.model, id = tile.item.id
-            if tile.item.state == .done && tile.item.outputExists { add("Show in Finder", tile.onReveal) }
+            if !tile.item.outputs.isEmpty { add("Show in Finder", tile.onReveal) }
             else { let url = tile.item.url; add("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
             if !model.busy {
                 if tile.item.state == .done {
-                    add("Convert Again") { model.resetItem(id); model.refreshChoices() }
+                    if !Model.isMergeTarget(model.target) && !model.inputs(for: tile.item, target: model.target).isEmpty {
+                        add("Convert Again") { model.start(only: id) }
+                    } else {
+                        add("Choose Format for Original") { model.resetItem(id); model.refreshChoices() }
+                    }
                 } else if tile.item.state == .failed || tile.item.state == .cancelled {
                     add("Retry", tile.retry)
                 }

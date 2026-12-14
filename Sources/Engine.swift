@@ -27,6 +27,7 @@ struct Options {
     var sheetIndex: Int?
     var byteLimit: Int { targetSizeKB > 0 ? targetSizeKB * 1000 : targetSizeMB * 1_000_000 }
     var outputDirectory: URL? = nil
+    var namingSource: URL? = nil
 }
 
 final class Cancellation {
@@ -120,6 +121,8 @@ enum Engine {
         Format(id: "gif", name: "GIF", family: .image),
         Format(id: "jp2", name: "JPEG 2000", family: .image),
         Format(id: "ico", name: "Windows icon", family: .image),
+        Format(id: "icns", name: "macOS icon", family: .image),
+        Format(id: "sheet", name: "Contact sheet · PNG", family: .image),
         // Video
         Format(id: "mp4", name: "MP4 · H.264", family: .video),
         Format(id: "hevc", name: "MP4 · HEVC (H.265)", family: .video),
@@ -191,6 +194,10 @@ enum Engine {
         toolLock.lock(); toolCache.removeAll(); toolLock.unlock()
     }
 
+    static func clearToolCache(for name: String) {
+        toolLock.lock(); toolCache.removeValue(forKey: name); toolLock.unlock()
+    }
+
     static var appSupportToolsDir: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
@@ -209,6 +216,10 @@ enum Engine {
         if let p = ProcessInfo.processInfo.environment["OTHERFORM_TOOLS"] {
             paths.append(URL(fileURLWithPath: p).appendingPathComponent(name).path)
         }
+        if name == "yt-dlp" {
+            // Prefer an in-app updated yt-dlp in Application Support over the bundled copy.
+            paths.append(appSupportToolsDir.appendingPathComponent(name).path)
+        }
         if Bundle.main.bundleURL.pathExtension == "appex" {
             let main = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
             paths.append(main.appendingPathComponent("Resources/tools/" + name).path)
@@ -216,7 +227,9 @@ enum Engine {
         if let p = Bundle.main.resourceURL {
             paths.append(p.appendingPathComponent("tools/" + name).path)
         }
-        paths.append(appSupportToolsDir.appendingPathComponent(name).path)
+        if name != "yt-dlp" {
+            paths.append(appSupportToolsDir.appendingPathComponent(name).path)
+        }
         if name == "soffice" {
             let bundleParent = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
             paths += [
@@ -258,11 +271,14 @@ enum Engine {
             switch f {
             case .image:
                 if out.id == "pdf" || out.id == "txt" { return true }
+                if out.id == "icns" { return tool("iconutil") != nil }
+                if out.id == "sheet" { return false }
                 return out.family == .image && (writableImages.contains(out.id) || (out.id == "webp" && webp) || (out.id == "avif" && ff))
             case .video:
                 guard ff else { return false }
-                if out.family == .video || out.family == .audio || out.id == "gif" { return true }
-                if ["png", "jpg"].contains(out.id) { return true }
+                if out.family == .video || out.family == .audio || out.id == "gif" || out.id == "sheet" { return true }
+                if ["png", "jpg", "pdf"].contains(out.id) { return true }
+                if out.id == "tiff" { return writableImages.contains("tiff") }
                 if out.id == "webp" { return webp }
                 return false
             case .audio:
@@ -270,15 +286,16 @@ enum Engine {
                 if out.family == .audio { return true }
                 if ["mp4", "mov", "mkv", "webm"].contains(out.id) { return true }
                 if ["png", "jpg", "pdf"].contains(out.id) { return true }
+                if out.id == "tiff" { return writableImages.contains("tiff") }
                 if out.id == "webp" { return webp }
                 return false
             case .pdf:
-                if ["png", "jpg", "tiff", "txt"].contains(out.id) { return true }
+                if ["png", "jpg", "tiff", "txt", "md", "html", "rtf"].contains(out.id) { return true }
                 if out.id == "webp" { return webp }
                 if out.id == "heic" { return writableImages.contains("heic") }
                 return false
             case .table:
-                return ["csv", "tsv", "json", "yaml", "xml", "plist", "xlsx", "html"].contains(out.id)
+                return ["csv", "tsv", "json", "yaml", "xml", "plist", "xlsx", "html", "md"].contains(out.id)
             case .subtitle:
                 return ff && (out.family == .subtitle || out.id == "txt")
             case .document:
@@ -544,6 +561,9 @@ enum Engine {
             _ = try JSONSerialization.jsonObject(with: Data(contentsOf: url), options: .fragmentsAllowed)
         } else if target == "plist" {
             _ = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil)
+        } else if target == "rtf" {
+            let data = try Data(contentsOf: url)
+            guard data.count >= 5, String(data: data.prefix(5), encoding: .ascii) == "{\\rtf" else { throw error }
         } else if ["txt","csv","tsv","md","html","yaml","xml","srt","vtt"].contains(target) {
             _ = try DataEngine.loadUTF8(url)
         }
@@ -624,6 +644,7 @@ enum Engine {
             }
         }
 
+        let stemSource = (options.namingSource ?? input).standardizedFileURL
         try stamp.validate(input)
         var outputs: [URL] = []
         do {
@@ -631,7 +652,7 @@ enum Engine {
                 try cancellation.check()
                 var moved = false
                 for _ in 0..<100 {
-                    let dest = uniqueDestination(input, ext: outExt, dir: directory, suffix: suffix)
+                    let dest = uniqueDestination(stemSource, ext: outExt, dir: directory, suffix: suffix)
                     if renamex_np(file.path, dest.path, UInt32(RENAME_EXCL)) == 0 {
                         outputs.append(dest)
                         moved = true
@@ -681,8 +702,104 @@ enum Engine {
 
         for (stamp, input) in zip(stamps, inputs) { try stamp.validate(input) }
         try verify(staged, target: "pdf", options: options, workspace: workspace, cancellation: cancellation)
+        try cancellation.check()
+        let stemSource = (options.namingSource ?? inputs[0]).standardizedFileURL
         for _ in 0..<100 {
-            let dest = uniqueDestination(inputs[0], ext: "pdf", dir: directory, suffix: "-merged")
+            let dest = uniqueDestination(stemSource, ext: "pdf", dir: directory, suffix: "-merged")
+            if renamex_np(staged.path, dest.path, UInt32(RENAME_EXCL)) == 0 {
+                progress(1.0)
+                return dest
+            }
+            let code = errno
+            if code != EEXIST { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
+        }
+        throw OtherformError("Could not reserve an output filename.")
+    }
+
+    // MARK: - Multi-Image Animated GIF
+
+    static func mergeToGIF(
+        _ rawInputs: [URL],
+        options: Options = Options(),
+        cancellation: Cancellation = Cancellation(),
+        progress: @escaping (Double) -> Void = { _ in }
+    ) throws -> URL {
+        try cancellation.check()
+        let inputs = rawInputs.map(\.standardizedFileURL)
+        guard inputs.count >= 2 else {
+            throw OtherformError("Select at least two images to create an animated GIF.")
+        }
+        let fm = FileManager.default
+        let directory = (options.outputDirectory ?? inputs[0].deletingLastPathComponent()).standardizedFileURL
+        let activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "Converting files")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
+        try prepare(directory, files: inputs)
+        let stamps = try inputs.map(SourceStamp.init)
+
+        let workspace = directory.appendingPathComponent(".otherform-gif-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: workspace, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: workspace) }
+
+        let staged = workspace.appendingPathComponent("animated.gif")
+        try DocumentEngine.mergeToGIF(inputs, options: options, workspace: workspace, cancellation: cancellation, output: staged, progress: progress)
+        try cancellation.check()
+
+        for (stamp, input) in zip(stamps, inputs) { try stamp.validate(input) }
+        try verify(staged, target: "gif", options: options, workspace: workspace, cancellation: cancellation)
+        guard let src = CGImageSourceCreateWithURL(staged as CFURL, nil), CGImageSourceGetCount(src) >= 2 else {
+            throw OtherformError("Could not verify the animated GIF frames.")
+        }
+        try cancellation.check()
+        let stemSource = (options.namingSource ?? inputs[0]).standardizedFileURL
+        for _ in 0..<100 {
+            let dest = uniqueDestination(stemSource, ext: "gif", dir: directory, suffix: "-animated")
+            if renamex_np(staged.path, dest.path, UInt32(RENAME_EXCL)) == 0 {
+                progress(1.0)
+                return dest
+            }
+            let code = errno
+            if code != EEXIST { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
+        }
+        throw OtherformError("Could not reserve an output filename.")
+    }
+
+    // MARK: - Multi-File Merge to Multi-Page TIFF
+
+    static func mergeToTIFF(
+        _ rawInputs: [URL],
+        options: Options = Options(),
+        cancellation: Cancellation = Cancellation(),
+        progress: @escaping (Double) -> Void = { _ in }
+    ) throws -> URL {
+        try cancellation.check()
+        let inputs = rawInputs.map(\.standardizedFileURL)
+        guard inputs.count >= 2 else {
+            throw OtherformError("Select at least two images or PDFs to merge into a TIFF.")
+        }
+        let fm = FileManager.default
+        let directory = (options.outputDirectory ?? inputs[0].deletingLastPathComponent()).standardizedFileURL
+        let activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "Converting files")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
+        try prepare(directory, files: inputs)
+        let stamps = try inputs.map(SourceStamp.init)
+
+        let workspace = directory.appendingPathComponent(".otherform-tiff-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: workspace, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: workspace) }
+
+        let staged = workspace.appendingPathComponent("merged.tiff")
+        let expectedFrames = try DocumentEngine.mergeToTIFF(inputs, options: options, workspace: workspace, cancellation: cancellation, output: staged, progress: progress)
+        try cancellation.check()
+
+        for (stamp, input) in zip(stamps, inputs) { try stamp.validate(input) }
+        try verify(staged, target: "tiff", options: options, workspace: workspace, cancellation: cancellation)
+        guard let src = CGImageSourceCreateWithURL(staged as CFURL, nil), CGImageSourceGetCount(src) == expectedFrames else {
+            throw OtherformError("Could not verify all multi-page TIFF frames.")
+        }
+        try cancellation.check()
+        let stemSource = (options.namingSource ?? inputs[0]).standardizedFileURL
+        for _ in 0..<100 {
+            let dest = uniqueDestination(stemSource, ext: "tiff", dir: directory, suffix: "-merged")
             if renamex_np(staged.path, dest.path, UInt32(RENAME_EXCL)) == 0 {
                 progress(1.0)
                 return dest

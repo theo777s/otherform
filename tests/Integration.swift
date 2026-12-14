@@ -114,6 +114,33 @@ import PDFKit
         let rows = [["name", "note"], ["Zoë", "a,b"], ["line", "first\nsecond"], ["quote", "say \"hello\""]]
         try "name,note\r\nZoë,\"a,b\"\r\nline,\"first\nsecond\"\r\nquote,\"say \"\"hello\"\"\"\r\n".write(to: csv, atomically: false, encoding: .utf8)
 
+        let markdownTable = try Engine.convert(csv, to: "md", options: options)[0]
+        let tableText = try String(contentsOf: markdownTable, encoding: .utf8)
+        try assert(tableText.hasPrefix("| name | note |\n| --- | --- |") && tableText.contains("first<br>second"), "CSV → Markdown header and multiline cell")
+        let ragged = root.appendingPathComponent("ragged.tsv")
+        try "one\na|b\t<tag>\n".write(to: ragged, atomically: false, encoding: .utf8)
+        let escaped = try Engine.convert(ragged, to: "md", options: options)[0]
+        try assert(try String(contentsOf: escaped, encoding: .utf8).contains("| a\\|b | &lt;tag&gt; |"), "Markdown escapes pipes and HTML in uneven rows")
+
+        var history = OutputHistory()
+        history.record([markdownTable], bytes: 1)
+        history.record([ragged, escaped], bytes: 2)
+        try FileManager.default.removeItem(at: ragged)
+        history = history.checked()
+        let remainingBytes = Int64(try Data(contentsOf: escaped).count)
+        try assert(history.current?.files == [escaped] && history.current?.bytes == remainingBytes, "Partial deletion updates batch and bytes")
+        try FileManager.default.removeItem(at: escaped)
+        history = history.checked()
+        try assert(history.current?.files == [markdownTable], "Deleted latest falls back to preceding export")
+        history.select(0)
+        try assert(history.checked().current == nil && history.batches.count == 1, "Browsing source preserves exports")
+        try FileManager.default.removeItem(at: markdownTable)
+        try assert(history.checked().batches.isEmpty, "Last deletion restores original")
+        history.record([markdownTable], bytes: 2)
+        try assert(history.batches.count == 1 && history.current?.bytes == 2, "Reused output path replaces missing version")
+        for index in 0..<20 { history.record([root.appendingPathComponent("version-\(index)")], bytes: 1) }
+        try assert(history.batches.count == 12 && history.selection == 12, "Bounded history preserves source")
+
         let json = try Engine.convert(csv, to: "json", options: options)[0]
         try assert(try JSONSerialization.jsonObject(with: Data(contentsOf: json)) as? [[String]] == rows, "CSV → JSON preserves Unicode, commas, newlines, quotes")
 
@@ -268,6 +295,12 @@ import PDFKit
         let mp3FromFlac = try Engine.convert(flacFile, to: "mp3", options: options)[0]
         try assert((try mp3FromFlac.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) > 0, "FLAC → MP3")
 
+        let poster = try Engine.convert(video, to: "pdf", options: options)[0]
+        try assert(PDFDocument(url: poster)?.pageCount == 1, "Video → one-page PDF poster")
+        for input in [video, flacFile] {
+            let tiff = try Engine.convert(input, to: "tiff", options: options)[0]
+            try assert(try DocumentEngine.decodeImageIO(tiff, options: Options()).width > 0, "Media → decodable TIFF")
+        }
         let wavePNG = try Engine.convert(flacFile, to: "png", options: options)[0]
         let waveImg = try DocumentEngine.decodeImageIO(wavePNG, options: Options())
         try assert(waveImg.width == 1920 && waveImg.height == 640, "Audio → Waveform PNG (1920×640)")
@@ -332,10 +365,241 @@ import PDFKit
             try assert(try DocumentEngine.decodeImageIO(file, options: Options()).width == 96, "concurrent output intact")
         }
 
+        // New zero-bloat combos: ICNS, Video Contact Sheet, PDF -> MD/HTML/RTF, Animated GIF, Multi-page TIFF, Markdown literal escaping
+        if Engine.tool("iconutil") != nil {
+            let icnsOut = try Engine.convert(input, to: "icns", options: options)[0]
+            try assert(icnsOut.pathExtension == "icns", "image to macOS ICNS icon pack")
+            let icnsSrc = CGImageSourceCreateWithURL(icnsOut as CFURL, nil)
+            try assert(icnsSrc != nil && CGImageSourceGetCount(icnsSrc!) >= 1, "ICNS readable by ImageIO")
+        }
+
+        if Engine.tool("ffmpeg") != nil {
+            let sheetOut = try Engine.convert(video, to: "sheet", options: options)[0]
+            try assert(sheetOut.pathExtension == "png" && sheetOut.lastPathComponent.contains("-sheet"), "video to contact sheet PNG")
+            let sheetImg = try DocumentEngine.decodeImageIO(sheetOut, options: Options())
+            try assert(sheetImg.width > 0 && sheetImg.height > 0, "contact sheet dimensions valid")
+        }
+
+        let textDoc = root.appendingPathComponent("prose.txt")
+        try "Hello Otherform\nSecond paragraph.".write(to: textDoc, atomically: true, encoding: .utf8)
+        let textPDF = try Engine.convert(textDoc, to: "pdf", options: options)[0]
+        let pdfToMD = try Engine.convert(textPDF, to: "md", options: options)[0]
+        try assert(try String(contentsOf: pdfToMD, encoding: .utf8).contains("Hello Otherform"), "PDF to Markdown preserves text")
+        let pdfToHTML = try Engine.convert(textPDF, to: "html", options: options)[0]
+        let htmlContent = try String(contentsOf: pdfToHTML, encoding: .utf8)
+        try assert(htmlContent.contains("Hello Otherform") && htmlContent.contains("<html"), "PDF to HTML valid")
+        let pdfToRTF = try Engine.convert(textPDF, to: "rtf", options: options)[0]
+        let rtfContent = try String(contentsOf: pdfToRTF, encoding: .ascii)
+        try assert(rtfContent.hasPrefix("{\\rtf") && rtfContent.contains("Hello Otherform"), "PDF to RTF valid")
+
+        let secondImage = root.appendingPathComponent("frame2.png")
+        try fm.copyItem(at: input, to: secondImage)
+        let animGIF = try Engine.mergeToGIF([input, secondImage], options: options)
+        let gifSrc = CGImageSourceCreateWithURL(animGIF as CFURL, nil)
+        try assert(gifSrc != nil && CGImageSourceGetCount(gifSrc!) == 2, "images to animated GIF produces 2 frames")
+
+        let multiTIFF = try Engine.mergeToTIFF([input, secondImage], options: options)
+        let tiffSrc = CGImageSourceCreateWithURL(multiTIFF as CFURL, nil)
+        try assert(tiffSrc != nil && CGImageSourceGetCount(tiffSrc!) == 2, "images to multi-page TIFF produces 2 frames")
+
+        let trickyCSV = root.appendingPathComponent("literal.csv")
+        try "Name,Formula\n*bold*,`code` [link](https://example.com) ![img](a.png)\n".write(to: trickyCSV, atomically: true, encoding: .utf8)
+        let trickyMD = try Engine.convert(trickyCSV, to: "md", options: options)[0]
+        let trickyText = try String(contentsOf: trickyMD, encoding: .utf8)
+        try assert(trickyText.contains("\\*bold\\*") && trickyText.contains("\\`code\\`") && trickyText.contains("\\[link\\]"), "Markdown table escapes emphasis, backticks, and links")
+
+        // LinkDownloader URL recognition, quality/args, metadata parsing, QuickTime normalization & bundled yt-dlp check
+        try assert(LinkDownloader.extractWebURL(from: "  https://x.com/user/status/1234567890 \n")?.host == "x.com", "recognizes X video link")
+        try assert(LinkDownloader.extractWebURL(from: "https://youtu.be/dQw4w9WgXcQ")?.host == "youtu.be", "recognizes YouTube short link")
+        try assert(LinkDownloader.extractWebURL(from: "not a url") == nil, "rejects plain text")
+        try assert(LinkDownloader.extractWebURL(from: "https://x.com/a\nhttps://x.com/b") == nil, "rejects multi-line paste")
+        try assert(LinkDownloader.extractWebURL(from: "file:///tmp/test.mp4") == nil, "rejects file URLs")
+        try assert(Engine.tool("yt-dlp") != nil, "standalone yt-dlp bundled and discoverable")
+
+        // DownloadQuality enum contract
+        try assert(
+            DownloadQuality.allCases == [.best, .p2160, .p1080, .p720, .p480, .audioOnly],
+            "DownloadQuality exposes all expected cases"
+        )
+        try assert(
+            DownloadQuality.allCases.map(\.label) == ["Best", "2160p (4K)", "1080p", "720p", "480p", "Audio only"],
+            "DownloadQuality labels match UI contract"
+        )
+
+        // yt-dlp argument construction (no blind --merge-output-format mp4)
+        let sampleURL = URL(string: "https://www.youtube.com/watch?v=dQw4w9WgXcQ")!
+        let fakeStage = root.appendingPathComponent("stage")
+        let audioArgs = LinkDownloader.buildArguments(for: sampleURL, stagingDirectory: fakeStage, quality: .audioOnly, ffmpegDirectory: "/opt/tools")
+        try assert(
+            !audioArgs.contains("--merge-output-format") &&
+            audioArgs.contains("-x") &&
+            audioArgs.contains("m4a") &&
+            audioArgs.contains("bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best") &&
+            audioArgs.contains("--ffmpeg-location"),
+            "audioOnly yt-dlp args extract M4A cleanly without forcing mp4 merge"
+        )
+        let bestArgs = LinkDownloader.buildArguments(for: sampleURL, stagingDirectory: fakeStage, quality: .best, ffmpegDirectory: "/opt/tools")
+        try assert(
+            !bestArgs.contains("--merge-output-format") &&
+            bestArgs.contains("-S") &&
+            bestArgs.contains("vcodec:h265,acodec:aac,ext:mp4:m4a") &&
+            bestArgs.contains("bv*+ba/b"),
+            "best quality yt-dlp args prefer QuickTime codecs without forcing mp4 merge"
+        )
+        let uhdArgs = LinkDownloader.buildArguments(for: sampleURL, stagingDirectory: fakeStage, quality: .p2160)
+        try assert(uhdArgs.contains("res:2160,vcodec:h265,acodec:aac,ext:mp4:m4a"), "2160p yt-dlp args allow HEVC/H.264 up to 2160p")
+        let hdArgs = LinkDownloader.buildArguments(for: sampleURL, stagingDirectory: fakeStage, quality: .p1080)
+        try assert(hdArgs.contains("res:1080,vcodec:h264,acodec:aac,ext:mp4:m4a"), "1080p yt-dlp args cap res:1080")
+        let p720Args = LinkDownloader.buildArguments(for: sampleURL, stagingDirectory: fakeStage, quality: .p720)
+        try assert(p720Args.contains("res:720,vcodec:h264,acodec:aac,ext:mp4:m4a"), "720p yt-dlp args cap res:720")
+        let p480Args = LinkDownloader.buildArguments(for: sampleURL, stagingDirectory: fakeStage, quality: .p480)
+        try assert(p480Args.contains("res:480,vcodec:h264,acodec:aac,ext:mp4:m4a"), "480p yt-dlp args cap res:480")
+        let metaArgs = LinkDownloader.buildMetadataArguments(for: sampleURL)
+        try assert(
+            metaArgs.contains("--dump-single-json") && metaArgs.contains("--no-playlist") && metaArgs.contains("--skip-download"),
+            "metadata fetch args inspect single JSON without downloading"
+        )
+
+        for args in [metaArgs, bestArgs, audioArgs, uhdArgs, hdArgs, p720Args, p480Args] {
+            try assert(args.contains("--ignore-config"), "yt-dlp ignores external configuration")
+            try assert(args.contains("--no-playlist") && zip(args, args.dropFirst()).contains {
+                $0.0 == "--playlist-items" && $0.1 == "1"
+            }, "yt-dlp limits standalone playlists to the first item")
+        }
+
+        // Metadata JSON parsing
+        let directMetaJSON = """
+        {
+          "title": "  Sample Launch Keynote  ",
+          "thumbnail": "https://i.ytimg.com/vi/abc/maxresdefault.jpg",
+          "duration": 185.5,
+          "ext": "MP4"
+        }
+        """.data(using: .utf8)!
+        let parsedDirect = try LinkDownloader.parseMetadataJSON(directMetaJSON, fallbackURL: sampleURL)
+        try assert(
+            parsedDirect == LinkMetadata(
+                title: "Sample Launch Keynote",
+                host: "youtube.com",
+                thumbnailURL: URL(string: "https://i.ytimg.com/vi/abc/maxresdefault.jpg"),
+                duration: 185.5,
+                ext: "mp4"
+            ),
+            "parses direct yt-dlp metadata JSON and cleans host"
+        )
+
+        let thumbsFallbackJSON = """
+        {
+          "fulltitle": "Short Clip",
+          "thumbnails": [
+            {"url": "https://img.example.com/small.jpg", "width": 320, "height": 180, "preference": 0},
+            {"url": "https://img.example.com/hd.jpg", "width": 1280, "height": 720, "preference": 0},
+            {"url": "https://img.example.com/preferred.jpg", "width": 640, "height": 360, "preference": 5}
+          ],
+          "duration": 42
+        }
+        """.data(using: .utf8)!
+        let mobileXURL = URL(string: "https://mobile.x.com/user/status/42")!
+        let parsedFallback = try LinkDownloader.parseMetadataJSON(thumbsFallbackJSON, fallbackURL: mobileXURL)
+        try assert(
+            parsedFallback.title == "Short Clip" &&
+            parsedFallback.host == "x.com" &&
+            parsedFallback.thumbnailURL == URL(string: "https://img.example.com/preferred.jpg") &&
+            parsedFallback.duration == 42 &&
+            parsedFallback.ext == nil,
+            "falls back to best thumbnails entry and cleans mobile host"
+        )
+        try rejects("invalid metadata JSON rejected") {
+            _ = try LinkDownloader.parseMetadataJSON(Data("not json".utf8), fallbackURL: sampleURL)
+        }
+
+        // QuickTime playability normalization plan & real FFmpeg normalization tests
+        var playableProbe = MediaProbe(); playableProbe.videoCount = 1; playableProbe.audioCount = 1; playableProbe.videoCodec = "h264"; playableProbe.audioCodec = "aac"
+        try assert(LinkDownloader.normalizationPlan(ext: "mp4", probe: playableProbe, stripMetadata: false) == .none, "H.264+AAC MP4 needs no normalization")
+        try assert(LinkDownloader.normalizationPlan(ext: "mp4", probe: playableProbe, stripMetadata: true) == .stripMetadataOnly, "H.264+AAC MP4 with stripMetadata strips in-place")
+        try assert(LinkDownloader.normalizationPlan(ext: "mkv", probe: playableProbe, stripMetadata: false) == .remuxToMP4, "H.264+AAC MKV remuxes losslessly to MP4")
+
+        var opusInMP4 = playableProbe; opusInMP4.audioCodec = "opus"
+        try assert(LinkDownloader.normalizationPlan(ext: "mp4", probe: opusInMP4, stripMetadata: false) == .remuxVideoTranscodeAudioToMP4, "H.264+Opus MP4 copies video and transcodes audio to AAC")
+
+        var av1InMP4 = playableProbe; av1InMP4.videoCodec = "av1"
+        try assert(LinkDownloader.normalizationPlan(ext: "mp4", probe: av1InMP4, stripMetadata: false) == .transcodeToH264MP4, "AV1 MP4 transcodes to H.264+AAC MP4")
+
+        let dlStage = root.appendingPathComponent("dl-normalize")
+        try fm.createDirectory(at: dlStage, withIntermediateDirectories: true)
+
+        let validationStage = root.appendingPathComponent("validation")
+        try fm.createDirectory(at: validationStage, withIntermediateDirectories: false)
+        let inside = validationStage.appendingPathComponent("inside.mp4")
+        let outside = root.appendingPathComponent("validation-outside.mp4")
+        let symlink = validationStage.appendingPathComponent("link.mp4")
+        try Data([1]).write(to: inside)
+        try Data([2]).write(to: outside)
+        try fm.createSymbolicLink(at: symlink, withDestinationURL: outside)
+        try assert(LinkDownloader.validatedStagedFile(inside.path, inside: validationStage) != nil, "accepts staged regular file")
+        try assert(LinkDownloader.validatedStagedFile(outside.path, inside: validationStage) == nil, "rejects outside file")
+        try assert(LinkDownloader.validatedStagedFile(symlink.path, inside: validationStage) == nil, "rejects staged symlink")
+
+        // Synthetic VP9 + Opus WebM clip -> normalized to playable H.264 + AAC MP4, single file only
+        let vp9Webm = dlStage.appendingPathComponent("Synthetic Clip [vp9].webm")
+        try Engine.run(
+            ffmpeg,
+            ["-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+             "-f", "lavfi", "-i", "testsrc=size=160x90:rate=15",
+             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+             "-t", "1", "-c:v", "libvpx-vp9", "-crf", "36", "-b:v", "0", "-deadline", "realtime", "-cpu-used", "8",
+             "-c:a", "libopus", "-b:a", "96k", "-metadata", "artist=PrivateName", vp9Webm.path],
+            workspace: root,
+            cancellation: Cancellation()
+        )
+        let normalizedFromWebm = try LinkDownloader.normalizeForQuickTime(vp9Webm, stripMetadata: true, workspace: dlStage, cancellation: Cancellation())
+        let webmOutProbe = MediaEngine.probe(normalizedFromWebm, workspace: root, cancellation: Cancellation())
+        try assert(
+            normalizedFromWebm.pathExtension.lowercased() == "mp4" &&
+            !fm.fileExists(atPath: vp9Webm.path) &&
+            webmOutProbe.videoCodec == "h264" &&
+            webmOutProbe.audioCodec == "aac" &&
+            !webmOutProbe.personalTags,
+            "VP9+Opus WebM normalizes to single playable H.264+AAC MP4 and removes intermediate"
+        )
+        try Engine.run(ffmpeg, ["-hide_banner", "-loglevel", "error", "-nostdin", "-i", normalizedFromWebm.path, "-f", "null", "-"], workspace: root, cancellation: Cancellation())
+        try assert(true, "normalized VP9+Opus clip decodes cleanly")
+
+        // Synthetic H.264 + Opus MKV -> lossless video copy + AAC audio MP4
+        let h264OpusMKV = dlStage.appendingPathComponent("Stream Copy Clip [opus].mkv")
+        try Engine.run(
+            ffmpeg,
+            ["-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+             "-f", "lavfi", "-i", "testsrc=size=128x96:rate=15",
+             "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000",
+             "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+             "-c:a", "libopus", "-b:a", "96k", h264OpusMKV.path],
+            workspace: root,
+            cancellation: Cancellation()
+        )
+        let normalizedFromMKV = try LinkDownloader.normalizeForQuickTime(h264OpusMKV, stripMetadata: false, workspace: dlStage, cancellation: Cancellation())
+        let mkvOutProbe = MediaEngine.probe(normalizedFromMKV, workspace: root, cancellation: Cancellation())
+        try assert(
+            normalizedFromMKV.pathExtension.lowercased() == "mp4" &&
+            !fm.fileExists(atPath: h264OpusMKV.path) &&
+            mkvOutProbe.videoCodec == "h264" &&
+            mkvOutProbe.audioCodec == "aac",
+            "H.264+Opus MKV stream-copies video and transcodes audio to playable MP4"
+        )
+
+        // Already-playable H.264 + AAC MP4 stays untouched when stripMetadata is false
+        let untouched = try LinkDownloader.normalizeForQuickTime(normalizedFromMKV, stripMetadata: false, workspace: dlStage, cancellation: Cancellation())
+        try assert(untouched == normalizedFromMKV, "already QuickTime-playable MP4 is left untouched")
+
         let token = Cancellation()
         token.cancel()
         try rejects("cancelled batch never starts") { _ = try Engine.convert(input, to: "png", options: options, cancellation: token) }
-        try assert(!(try fm.contentsOfDirectory(atPath: outputs.path)).contains(where: { $0.hasPrefix(".otherform-") }), "temporary conversion files cleaned up")
+        try rejects("cancelled merge never commits") { _ = try Engine.mergeToPDF([input, secondImage], options: options, cancellation: token) }
+        try rejects("cancelled metadata fetch never starts") { _ = try LinkDownloader.fetchMetadata(sampleURL, cancellation: token) }
+        try rejects("cancelled link download leaves no staging folder") {
+            _ = try LinkDownloader.download(sampleURL, to: outputs, quality: .best, stripMetadata: false, cancellation: token) { _ in }
+        }
+        try assert(!(try fm.contentsOfDirectory(atPath: outputs.path)).contains(where: { $0.hasPrefix(".otherform-") }), "temporary conversion and download files cleaned up")
 
         print("\(passed) checks passed.")
     }

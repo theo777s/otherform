@@ -38,6 +38,7 @@ final class PulseSurface: MTKView, MTKViewDelegate {
     private var trackingArea: NSTrackingArea?
     private var lastPulse: CFTimeInterval = -100
     private var clickMonitor: Any?
+    private var screenMaxFPS: Int = 60
 
     override var isOpaque: Bool { false }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -72,7 +73,27 @@ final class PulseSurface: MTKView, MTKViewDelegate {
         let count: Int
     }
 
-    private static let field: Field? = {
+    private static var cachedField: Field?
+    private static var fieldLoadStarted = false
+    private static var fieldWaiters: [() -> Void] = []
+
+    private static func ensureField(onReady: @escaping () -> Void) {
+        if cachedField != nil { return }
+        fieldWaiters.append(onReady)
+        guard !fieldLoadStarted else { return }
+        fieldLoadStarted = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let built = buildField()
+            DispatchQueue.main.async {
+                cachedField = built
+                let waiters = fieldWaiters
+                fieldWaiters.removeAll()
+                for waiter in waiters { waiter() }
+            }
+        }
+    }
+
+    private static func buildField() -> Field? {
         guard let gpu = MTLCreateSystemDefaultDevice(), let queue = gpu.makeCommandQueue() else { return nil }
         // Prefer the precompiled library; fall back to the bundled shader source
         // when the build machine had no Metal toolchain.
@@ -113,7 +134,7 @@ final class PulseSurface: MTKView, MTKViewDelegate {
             command.commit()
         }
         return Field(queue: queue, render: render, step: step, points: points, state: state, count: count)
-    }()
+    }
 
     // Derive rays from the SVG at 3x. Reject paths into counters and neighbouring
     // strokes, then spread the exposed edges into a soft outward fan.
@@ -238,8 +259,11 @@ final class PulseSurface: MTKView, MTKViewDelegate {
 
     private func wakeForInteraction() {
         lastInteraction = CACurrentMediaTime()
-        guard !stopped, isVisible,
-              isActive, Self.field != nil else { return }
+        guard !stopped, isVisible, isActive else { return }
+        guard Self.cachedField != nil else {
+            Self.ensureField { [weak self] in self?.visibilityChanged() }
+            return
+        }
         if isPaused {
             lastFrame = CACurrentMediaTime()
             isPaused = false
@@ -248,11 +272,15 @@ final class PulseSurface: MTKView, MTKViewDelegate {
     }
 
     private func updateRefreshRate() {
-        let maxFPS = min(120, window?.screen?.maximumFramesPerSecond ?? 60)
-        let targetFPS = (pointerInside || dropActive || influence > 0.02) ? maxFPS : 45
+        let targetFPS = (pointerInside || dropActive || influence > 0.02) ? screenMaxFPS : 45
         if preferredFramesPerSecond != targetFPS {
             preferredFramesPerSecond = targetFPS
         }
+    }
+
+    @objc private func screenChanged() {
+        screenMaxFPS = min(120, window?.screen?.maximumFramesPerSecond ?? 60)
+        updateRefreshRate()
     }
 
     override func viewDidMoveToWindow() {
@@ -260,10 +288,13 @@ final class PulseSurface: MTKView, MTKViewDelegate {
         NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: nil)
         if let window {
             for event in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didResignKeyNotification, NSWindow.didBecomeKeyNotification] {
                 NotificationCenter.default.addObserver(self, selector: #selector(visibilityChanged), name: event, object: window)
             }
+            NotificationCenter.default.addObserver(self, selector: #selector(screenChanged), name: NSWindow.didChangeScreenNotification, object: window)
+            screenMaxFPS = min(120, window.screen?.maximumFramesPerSecond ?? 60)
         }
         if let clickMonitor { NSEvent.removeMonitor(clickMonitor); self.clickMonitor = nil }
         if window != nil {
@@ -292,8 +323,13 @@ final class PulseSurface: MTKView, MTKViewDelegate {
     }
 
     @objc private func visibilityChanged() {
-        guard !stopped, isVisible, Self.field != nil else {
+        guard !stopped, isVisible else {
             isPaused = true
+            return
+        }
+        guard Self.cachedField != nil else {
+            isPaused = true
+            Self.ensureField { [weak self] in self?.visibilityChanged() }
             return
         }
         guard isActive else {
@@ -314,7 +350,7 @@ final class PulseSurface: MTKView, MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
-        guard !stopped, let field = Self.field, bounds.width > 0,
+        guard !stopped, let field = Self.cachedField, bounds.width > 0,
               let pass = currentRenderPassDescriptor, let drawable = currentDrawable,
               let command = field.queue.makeCommandBuffer() else { return }
 
@@ -553,7 +589,27 @@ final class FormatFlowSurface: MTKView, MTKViewDelegate {
         }
     }()
 
-    private static let pipelines: Pipelines? = {
+    private static var cachedPipelines: Pipelines?
+    private static var pipelinesLoadStarted = false
+    private static var pipelinesWaiters: [() -> Void] = []
+
+    private static func ensurePipelines(onReady: (() -> Void)? = nil) {
+        if cachedPipelines != nil { return }
+        if let onReady { pipelinesWaiters.append(onReady) }
+        guard !pipelinesLoadStarted else { return }
+        pipelinesLoadStarted = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let built = buildPipelines()
+            DispatchQueue.main.async {
+                cachedPipelines = built
+                let waiters = pipelinesWaiters
+                pipelinesWaiters.removeAll()
+                for waiter in waiters { waiter() }
+            }
+        }
+    }
+
+    private static func buildPipelines() -> Pipelines? {
         guard let gpu = MTLCreateSystemDefaultDevice(), let queue = gpu.makeCommandQueue() else { return nil }
         let library: MTLLibrary? = {
             if let url = Bundle.main.url(forResource: "default", withExtension: "metallib"),
@@ -587,9 +643,10 @@ final class FormatFlowSurface: MTKView, MTKViewDelegate {
         guard let fill = makePipeline(fillV, fillF),
               let grain = makePipeline(grainV, grainF) else { return nil }
         return Pipelines(queue: queue, fill: fill, grain: grain)
-    }()
+    }
 
     private var flight: ActiveFlight?
+    private var pendingRequest: FormatFlightRequest?
 
     override init(frame: CGRect, device: MTLDevice?) {
         super.init(frame: frame, device: device)
@@ -599,7 +656,7 @@ final class FormatFlowSurface: MTKView, MTKViewDelegate {
         clearColor = MTLClearColorMake(0, 0, 0, 0)
         preferredFramesPerSecond = 120
         delegate = self
-
+        Self.ensurePipelines()
     }
 
     required init(coder: NSCoder) { fatalError("Programmatic view") }
@@ -607,10 +664,12 @@ final class FormatFlowSurface: MTKView, MTKViewDelegate {
     func stop() {
         stopped = true
         flight = nil
+        pendingRequest = nil
         isPaused = true
     }
 
     func clearAndPause() {
+        pendingRequest = nil
         guard flight != nil || !isPaused else { return }
         flight = nil
         if bounds.width > 0 && bounds.height > 0 { draw() }
@@ -651,7 +710,17 @@ final class FormatFlowSurface: MTKView, MTKViewDelegate {
     }
 
     func triggerIfNeeded(_ request: FormatFlightRequest) {
-        guard !stopped, request.token != lastToken, let device = Self.pipelines?.queue.device else { return }
+        guard !stopped, request.token != lastToken else { return }
+        guard let device = Self.cachedPipelines?.queue.device else {
+            pendingRequest = request
+            Self.ensurePipelines { [weak self] in
+                guard let self, let pending = self.pendingRequest else { return }
+                self.pendingRequest = nil
+                self.triggerIfNeeded(pending)
+            }
+            return
+        }
+        pendingRequest = nil
         lastToken = request.token
 
         let now = CACurrentMediaTime()
@@ -728,7 +797,7 @@ final class FormatFlowSurface: MTKView, MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
-        guard !stopped, let pipelines = Self.pipelines,
+        guard !stopped, let pipelines = Self.cachedPipelines,
               bounds.width > 0, bounds.height > 0,
               let pass = currentRenderPassDescriptor, let drawable = currentDrawable,
               let command = pipelines.queue.makeCommandBuffer(),

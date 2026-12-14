@@ -8,6 +8,7 @@ enum TablerGlyph: String, CaseIterable {
     case arrowDownCircle = "arrow-down-circle"
     case check = "check"
     case circleX = "circle-x"
+    case folderFilled = "folder-filled"
     case folder = "folder"
     case help = "help"
     case infoCircle = "info-circle"
@@ -49,6 +50,7 @@ enum TablerIconCache {
         .arrowDownCircle: "<svg   xmlns=\"http://www.w3.org/2000/svg\"   width=\"24\"   height=\"24\"   viewBox=\"0 0 24 24\"   fill=\"none\"   stroke=\"#000000\"   stroke-width=\"2\"   stroke-linecap=\"round\"   stroke-linejoin=\"round\" >   <path d=\"M12 7v14\" />   <path d=\"M9 18l3 3l3 -3\" />   <path d=\"M12 7a2 2 0 1 0 0 -4a2 2 0 0 0 0 4\" /> </svg>",
         .check: "<svg   xmlns=\"http://www.w3.org/2000/svg\"   width=\"24\"   height=\"24\"   viewBox=\"0 0 24 24\"   fill=\"none\"   stroke=\"#000000\"   stroke-width=\"2\"   stroke-linecap=\"round\"   stroke-linejoin=\"round\" >   <path d=\"M5 12l5 5l10 -10\" /> </svg>",
         .circleX: "<svg   xmlns=\"http://www.w3.org/2000/svg\"   width=\"24\"   height=\"24\"   viewBox=\"0 0 24 24\"   fill=\"none\"   stroke=\"#000000\"   stroke-width=\"2\"   stroke-linecap=\"round\"   stroke-linejoin=\"round\" >   <path d=\"M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0\" />   <path d=\"M10 10l4 4m0 -4l-4 4\" /> </svg>",
+        .folderFilled: #"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="black"><path d="M5 3h4a1 1 0 0 1 .707 .293L12.414 6H19a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3H5a3 3 0 0 1 -3 -3V6a3 3 0 0 1 3 -3Z"/></svg>"#,
         .folder: "<svg   xmlns=\"http://www.w3.org/2000/svg\"   width=\"24\"   height=\"24\"   viewBox=\"0 0 24 24\"   fill=\"none\"   stroke=\"#000000\"   stroke-width=\"2\"   stroke-linecap=\"round\"   stroke-linejoin=\"round\" >   <path d=\"M5 4h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2\" /> </svg>",
         .help: "<svg   xmlns=\"http://www.w3.org/2000/svg\"   width=\"24\"   height=\"24\"   viewBox=\"0 0 24 24\"   fill=\"none\"   stroke=\"#000000\"   stroke-width=\"2\"   stroke-linecap=\"round\"   stroke-linejoin=\"round\" >   <path d=\"M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0\" />   <path d=\"M12 17l0 .01\" />   <path d=\"M12 13.5a1.5 1.5 0 0 1 1 -1.5a2.6 2.6 0 1 0 -3 -4\" /> </svg>",
         .infoCircle: "<svg   xmlns=\"http://www.w3.org/2000/svg\"   width=\"24\"   height=\"24\"   viewBox=\"0 0 24 24\"   fill=\"none\"   stroke=\"#000000\"   stroke-width=\"2\"   stroke-linecap=\"round\"   stroke-linejoin=\"round\" >   <path d=\"M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0\" />   <path d=\"M12 9h.01\" />   <path d=\"M11 12h1v4h1\" /> </svg>",

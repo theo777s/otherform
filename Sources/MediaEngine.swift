@@ -101,6 +101,7 @@ enum MediaEngine {
         switch target {
         case "hevc": return "mp4"
         case "prores": return "mov"
+        case "sheet": return "png"
         default: return target
         }
     }
@@ -198,8 +199,46 @@ enum MediaEngine {
             }
         }
 
+        // Video -> Contact Sheet (Adaptive 1x1 / 2x2 / 3x3 / 4x4 PNG grid)
+        if family == .video && target == "sheet" {
+            let info = probe(input, workspace: workspace, cancellation: cancellation)
+            let cols: Int
+            let rows: Int
+            if info.duration >= 12 { cols = 4; rows = 4 }
+            else if info.duration >= 4 { cols = 3; rows = 3 }
+            else if info.duration >= 0.6 { cols = 2; rows = 2 }
+            else { cols = 1; rows = 1 }
+            let totalFrames = cols * rows
+            let cellMax = options.maxDimension > 0 ? max(120, min(960, options.maxDimension / cols)) : 480
+            var args = [
+                "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-protocol_whitelist", "file,pipe"
+            ]
+            if info.duration >= 0.6 {
+                let offset = min(info.duration * 0.05, info.duration / Double(totalFrames * 2))
+                args += ["-ss", String(format: "%.3f", offset)]
+            }
+            let effectiveDuration = max(0.2, info.duration - (info.duration >= 0.6 ? min(info.duration * 0.05, info.duration / Double(totalFrames * 2)) : 0))
+            let vf: String
+            if totalFrames == 1 {
+                vf = "scale='min(\(cellMax),iw)':'min(\(cellMax),ih)':flags=lanczos:force_original_aspect_ratio=decrease"
+            } else {
+                let fpsValue = String(format: "%.4f", Double(totalFrames) / effectiveDuration)
+                vf = "fps=\(fpsValue),scale='min(\(cellMax),iw)':'min(\(cellMax),ih)':flags=lanczos:force_original_aspect_ratio=decrease,tile=\(cols)x\(rows):padding=6:margin=8:color=0x141414"
+            }
+            args += [
+                "-i", input.path,
+                "-an", "-sn",
+                "-vf", vf,
+                "-frames:v", "1",
+                out.path
+            ]
+            try Engine.runFFmpeg(ffmpeg, args, duration: info.duration, workspace: workspace, cancellation: cancellation, progress: progress)
+            return [(out, "-sheet")]
+        }
+
         // Video -> Poster / Thumbnail Image
-        if family == .video && targetFamily == .image && target != "gif" {
+        if family == .video && (targetFamily == .image || target == "pdf") && target != "gif" {
             let pngURL = target == "png" ? out : workspace.appendingPathComponent("frame.png")
             var vf = "thumbnail=n=24"
             if options.maxDimension > 0 {

@@ -6,8 +6,112 @@ import SwiftUI
 
 final class OtherformWindow: NSWindow, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     weak var model: Model?
+    private var clearHoldTimer: Timer?
+    private var clearHoldStart: CFTimeInterval = 0
+    private let clearHoldDuration: CFTimeInterval = 0.65
+
+    private func cancelClearHold(animated: Bool) {
+        clearHoldTimer?.invalidate()
+        clearHoldTimer = nil
+        guard let model, model.clearHoldProgress > 0 else { return }
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if animated && !reduced {
+            withAnimation(.easeOut(duration: 0.16)) { model.clearHoldProgress = 0 }
+        } else {
+            model.clearHoldProgress = 0
+        }
+    }
+
+    override func resignKey() {
+        cancelClearHold(animated: true)
+        super.resignKey()
+    }
+
+    private var hasModalPresentation: Bool {
+        attachedSheet != nil
+            || model?.isOptionsPopoverOpen == true
+            || (childWindows?.contains(where: { $0.isVisible && !($0 is QLPreviewPanel) }) == true)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown,
+           !(firstResponder is NSTextView),
+           !hasModalPresentation,
+           event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
+           event.charactersIgnoringModifiers?.lowercased() == "z",
+           let model, model.canUndoAddition {
+            model.undoLastAdded()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    @objc func undo(_ sender: Any?) {
+        guard !(firstResponder is NSTextView), !hasModalPresentation else { return }
+        model?.undoLastAdded()
+    }
+
+    override func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(undo(_:)) {
+            return !(firstResponder is NSTextView) && !hasModalPresentation && model?.canUndoAddition == true
+        }
+        return super.validateMenuItem(item)
+    }
 
     override func keyDown(with event: NSEvent) {
+        guard !hasModalPresentation else {
+            super.keyDown(with: event)
+            return
+        }
+        if let model, !(firstResponder is NSTextView),
+           (event.keyCode == 36 || event.keyCode == 76),
+           event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+            if event.isARepeat { return }
+            model.triggerPrimaryAction()
+            return
+        }
+        if let model, !(firstResponder is NSTextView),
+           event.keyCode == 53,
+           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+            if model.busy {
+                cancelClearHold(animated: false)
+                model.cancellation?.cancel()
+                return
+            }
+            if model.autoStartAfterLoad {
+                cancelClearHold(animated: false)
+                model.autoStartAfterLoad = false
+                return
+            }
+            if !model.items.isEmpty {
+                if event.isARepeat { return }
+                clearHoldTimer?.invalidate()
+                clearHoldStart = CACurrentMediaTime()
+                model.clearHoldProgress = 0.01
+                clearHoldTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                    guard let self, let model = self.model else { return }
+                    guard !model.busy, !model.items.isEmpty else {
+                        self.cancelClearHold(animated: false)
+                        return
+                    }
+                    let progress = min(1.0, (CACurrentMediaTime() - self.clearHoldStart) / self.clearHoldDuration)
+                    model.clearHoldProgress = progress
+                    if progress >= 1.0 {
+                        self.clearHoldTimer?.invalidate()
+                        self.clearHoldTimer = nil
+                        model.triggerPoofClearAll()
+                    }
+                }
+                return
+            }
+        }
+        if let model, !(firstResponder is NSTextView),
+           event.modifierFlags.intersection([.command, .control, .option, .shift]) == .option,
+           let item = model.items.first(where: { $0.id == model.selectedID }),
+           event.keyCode == 123 || event.keyCode == 124 {
+            model.selectVersion(item.history.selection + (event.keyCode == 123 ? -1 : 1), for: item.id)
+            return
+        }
         if let model, !(firstResponder is NSTextView), !model.items.isEmpty,
            event.modifierFlags.intersection([.command,.control,.option]).isEmpty {
             let current = model.items.firstIndex { $0.id == model.selectedID } ?? 0
@@ -34,6 +138,14 @@ final class OtherformWindow: NSWindow, QLPreviewPanelDataSource, QLPreviewPanelD
             }
         }
         super.keyDown(with: event)
+    }
+
+    override func keyUp(with event: NSEvent) {
+        if event.keyCode == 53 {
+            cancelClearHold(animated: true)
+            return
+        }
+        super.keyUp(with: event)
     }
 
     override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
@@ -101,6 +213,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var updateTimer: Timer?
+
     private func ensureWindowVisible() {
         if let window {
             NSApp.setActivationPolicy(.regular)
@@ -146,14 +260,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             self?.model.verifyOutputExistence()
         }
+        for name in [NSWindow.didChangeScreenNotification, NSWindow.didChangeBackingPropertiesNotification] {
+            NotificationCenter.default.addObserver(
+                forName: name,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                self?.model.handleScreenChange()
+            }
+        }
         win.center()
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         didShowWindow = true
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            self?.model.checkForUpdates(interactive: false)
+        // Wait 15s after launch so startup stays instant, then check at most once every 24h
+        // (and keep checking every 24h if the user leaves the app open).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15.0) { [weak self] in
+            self?.runScheduledUpdateChecks()
         }
+        if updateTimer == nil {
+            let timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+                self?.runScheduledUpdateChecks()
+            }
+            timer.tolerance = 600
+            updateTimer = timer
+        }
+    }
+
+    private func runScheduledUpdateChecks() {
+        model.checkForUpdates(interactive: false)
+        model.checkForToolUpdates(interactive: false)
     }
 
     private func setupMainMenu() {
@@ -189,6 +326,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let editItem = NSMenuItem(); menu.addItem(editItem)
         let editMenu = NSMenu(title: "Edit"); editItem.submenu = editMenu
+        editMenu.addItem(withTitle: "Undo", action: #selector(OtherformWindow.undo(_:)), keyEquivalent: "z")
+        editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         let pasteItem = editMenu.addItem(withTitle: "Paste", action: #selector(pasteFilesOrClipboard), keyEquivalent: "v")
         pasteItem.target = self
@@ -214,6 +353,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func showList() { model.viewMode = .list }
 
     @objc func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(startConversion) {
+            item.title = model.hasConversions ? "Convert Again" : "Convert"
+            return !model.busy && !model.items.isEmpty && !model.target.isEmpty && !model.invalidOptions && model.updatingStatus == nil
+        }
         if item.action == #selector(showIcons) { item.state = model.viewMode == .icons ? .on : .off }
         if item.action == #selector(showList) { item.state = model.viewMode == .list ? .on : .off }
         return true
@@ -234,9 +377,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let options = Options()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            if target == Model.mergePDFTargetID {
-                do { _ = try Engine.mergeToPDF(urls, options: options) }
-                catch { DispatchQueue.main.async { self?.presentFailure(urls, error: error) } }
+            if Model.isMergeTarget(target) {
+                do {
+                    switch target {
+                    case Model.mergeGIFTargetID:
+                        _ = try Engine.mergeToGIF(urls, options: options)
+                    case Model.mergeTIFFTargetID:
+                        _ = try Engine.mergeToTIFF(urls, options: options)
+                    default:
+                        _ = try Engine.mergeToPDF(urls, options: options)
+                    }
+                } catch {
+                    DispatchQueue.main.async { self?.presentFailure(urls, error: error) }
+                }
             } else {
                 let queue = OperationQueue()
                 queue.qualityOfService = .userInitiated

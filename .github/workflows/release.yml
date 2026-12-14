@@ -30,6 +30,8 @@ jobs:
         run: brew install ffmpeg webp
 
       - name: Build app (with Xcode actool Assets.car)
+        env:
+          OTHERFORM_MAX_MIN_OS: "26.0"
         run: ./build.sh
 
       - name: Verify release identity
@@ -38,6 +40,31 @@ jobs:
           test "$(plutil -extract CFBundleShortVersionString raw -o - "$PLIST")" = "${{ steps.ver.outputs.version }}"
           test -n "$OTHERFORM_UPDATE_KEY"
           test "$(plutil -extract OtherformUpdateKey raw -o - "$PLIST")" = "$OTHERFORM_UPDATE_KEY"
+
+      - name: Verify bundled tools and privacy
+        run: |
+          APP=dist/Otherform.app
+          TOOLS="$APP/Contents/Resources/tools"
+          fail=0
+          while IFS= read -r -d '' f; do
+            file -b "$f" | grep -q 'Mach-O' || continue
+            if otool -l "$f" | grep -A2 LC_RPATH | grep -q '/opt/homebrew/'; then
+              echo "::error::Homebrew LC_RPATH in $f"; fail=1
+            fi
+            if otool -L "$f" | tail -n +2 | grep -q '/opt/homebrew/'; then
+              echo "::error::Homebrew library reference in $f"; fail=1
+            fi
+          done < <(find "$APP" -type f -print0)
+          for tool in yt-dlp ffmpeg ffprobe cwebp dwebp; do
+            test -x "$TOOLS/$tool" || { echo "::error::Missing bundled $tool"; fail=1; continue; }
+            if [[ "$tool" == yt-dlp ]]; then args=(--version); else args=(-version); fi
+            env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP/" "$TOOLS/$tool" "${args[@]}" >/dev/null \
+              || { echo "::error::Bundled $tool failed to run with a clean environment"; fail=1; }
+          done
+          if git grep -nIE '/Users/[A-Za-z0-9._-]+/|/Volumes/[^/]+/[^/]+/|MacBook|@(gmail|googlemail|icloud|me)\.com' -- . ':!.github/workflows/release.yml'; then
+            echo "::error::Personal paths or identifiers found in tracked files"; fail=1
+          fi
+          exit "$fail"
 
       - name: Run integration tests
         run: ./test.sh

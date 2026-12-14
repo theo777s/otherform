@@ -115,6 +115,7 @@ struct OtherformView: View {
     @State private var showingOptions = false
     @State private var gearHovered = false
     @State private var folderHovered = false
+    @State private var primaryHovered = false
     @Namespace private var glassNS
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -130,7 +131,8 @@ struct OtherformView: View {
     }
 
     private var hasOptions: Bool {
-        model.hasWorkbook || model.activeFiles.contains { item in
+        if model.hasPendingLinks { return true }
+        return model.hasWorkbook || model.activeFiles.contains { item in
             item.family == .image
                 || item.family == .video
                 || item.family == .audio
@@ -138,18 +140,18 @@ struct OtherformView: View {
         }
     }
 
-    private var activeFamilies: Set<Family> {
-        let pending = model.items.filter { $0.state != .done }
-        return Set((pending.isEmpty ? model.items : pending).map(\.family))
-    }
-
     private func chipLabel(for format: Format) -> (title: String, tag: String?) {
+        let activeFamilies = model.familiesByTarget[format.id] ?? []
         switch format.id {
         case Model.mergePDFTargetID: return ("Merge", "PDF")
+        case Model.mergeTIFFTargetID: return ("Merge", "TIFF")
+        case Model.mergeGIFTargetID: return ("Anim", "GIF")
+        case "sheet": return ("Sheet", "PNG")
+        case "icns": return ("ICNS", nil)
         case "jpg": return ("JPEG", activeFamilies == [.audio] ? (model.spectrogram ? "Spec" : "Wave") : activeFamilies == [.video] ? "Frame" : nil)
         case "png": return ("PNG", activeFamilies == [.audio] ? (model.spectrogram ? "Spec" : "Wave") : activeFamilies == [.video] ? "Frame" : nil)
         case "webp": return ("WebP", activeFamilies == [.audio] ? (model.spectrogram ? "Spec" : "Wave") : activeFamilies == [.video] ? "Frame" : nil)
-        case "pdf": return ("PDF", activeFamilies == [.audio] ? (model.spectrogram ? "Spec" : "Wave") : nil)
+        case "pdf", "tiff": return (format.id.uppercased(), activeFamilies == [.audio] ? (model.spectrogram ? "Spec" : "Wave") : activeFamilies == [.video] ? "Frame" : nil)
         case "txt": return ("TXT", activeFamilies == [.image] ? "OCR" : nil)
         case "hevc": return ("HEVC", "H.265")
         case "prores": return ("ProRes", "MOV")
@@ -192,6 +194,11 @@ struct OtherformView: View {
                         .padding(.horizontal, 14)
                         .padding(.top, 8)
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
+                } else if let toolUpdate = model.availableToolUpdate {
+                    toolUpdateBanner(toolUpdate)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 8)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
                 } else if model.shouldShowToolBanner, let tools = model.toolStatus {
                     missingToolsBanner(tools)
                         .padding(.horizontal, 14)
@@ -226,7 +233,7 @@ struct OtherformView: View {
         }
         .ignoresSafeArea(edges: .top)
         .frame(width: 560)
-        .onDrop(of: [UTType.fileURL.identifier], isTargeted: $model.dropActive, perform: model.acceptDrop)
+        .onDrop(of: [UTType.fileURL.identifier, UTType.url.identifier], isTargeted: $model.dropActive, perform: model.acceptDrop)
         .onChange(of: model.hasActiveBanner) { _, _ in model.updateWindowSize(animated: true) }
     }
 
@@ -250,7 +257,7 @@ struct OtherformView: View {
                 withAnimation(morphAnimation) { model.clearCompleted() }
             }
             .disabled(model.finished == 0 || model.busy)
-            Button("Clear All") {
+            Button("Clear All (Hold ⎋)") {
                 withAnimation(morphAnimation) { model.clearAll() }
             }
             .disabled(model.items.isEmpty || model.busy)
@@ -258,6 +265,14 @@ struct OtherformView: View {
             Button(model.finderExtensionEnabled ? "Disable Finder Right-Click" : "Enable Finder Right-Click") {
                 model.toggleFinderExtension()
             }
+            Menu("Convert Again") {
+                Picker("Preferred Source", selection: $model.repeatSource) {
+                    Text("Prefer Originals").tag(Model.RepeatSource.original)
+                    Text("Prefer Latest Conversions").tag(Model.RepeatSource.latest)
+                }
+                .pickerStyle(.inline)
+            }
+            .disabled(model.busy)
             Toggle("Completion Sound", isOn: $model.completionSound)
             #if MOTION_PREVIEW
             Divider()
@@ -267,6 +282,8 @@ struct OtherformView: View {
             }
             #endif
             Button("Check for App Updates…") { model.checkForUpdates(interactive: true) }
+                .disabled(model.busy || model.updatingStatus != nil)
+            Button("Check for Tool Updates…") { model.checkForToolUpdates(interactive: true) }
                 .disabled(model.busy || model.updatingStatus != nil)
         } label: {
             TablerIcon(glyph: .settings, size: 16, strokeWidth: 1.75)
@@ -282,7 +299,6 @@ struct OtherformView: View {
         .onHover { gearHovered = $0 }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: gearHovered)
         .accessibilityLabel("Settings and actions")
-        .help("Settings and actions")
     }
 
     private func viewBinding(_ mode: Model.ViewMode) -> Binding<Bool> {
@@ -311,7 +327,7 @@ struct OtherformView: View {
                             .scaleEffect(model.dropActive && !reduceMotion ? 1.04 : 1.0)
                             .animation(morphAnimation, value: model.dropActive)
                         VStack(spacing: 4) {
-                            Text(model.dropActive ? "Release to add" : "Drop files or paste (⌘V)")
+                            Text(model.dropActive ? "Release to add" : "Drop files or paste links (⌘V)")
                                 .font(.system(size: 14.5, weight: .semibold))
                             Text("Images, SVG, Video, Audio, PDF, Docs, Excel & Data")
                                 .font(.system(size: 11.5))
@@ -325,7 +341,6 @@ struct OtherformView: View {
                 .buttonStyle(.plain)
                 .disabled(model.busy)
                 .accessibilityLabel("Choose files, drop files, or press Command V to paste")
-                .help("Choose files (⌘O) or paste from clipboard (⌘V)")
                 .transition(.opacity.combined(with: .scale(scale: 0.98)))
             } else {
                 let items = model.items
@@ -340,7 +355,7 @@ struct OtherformView: View {
                     .transition(.opacity)
                     .frame(height: model.fileViewportHeight)
 
-                    if !model.choices.isEmpty {
+                    if !model.choices.isEmpty && !model.hasPendingLinks {
                         Rectangle()
                             .fill(scheme == .dark ? Color.white.opacity(0.065) : Color.black.opacity(0.06))
                             .frame(height: 1)
@@ -380,6 +395,13 @@ struct OtherformView: View {
         }
         .overlay(alignment: .topLeading) {
             floatingDraggedOverlay
+        }
+        .overlay {
+            ClearPoofOverlay(burst: model.poofBurst, scheme: scheme, reduceMotion: reduceMotion) {
+                model.poofBurst = nil
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         .scaleEffect(model.dropActive && !reduceMotion ? 1.006 : 1.0)
         .animation(morphAnimation, value: model.dropActive)
@@ -432,7 +454,7 @@ struct OtherformView: View {
             onQuickLook: { model.toggleQuickLook(for: item.id) },
             onReveal: { model.revealOutputs(for: item.id) },
             onVerify: { model.verifyOutputExistence(for: item.id) },
-            retry: { model.start(only: model.target == Model.mergePDFTargetID ? nil : item.id) }
+            retry: { model.start(only: Model.isMergeTarget(model.target) ? nil : item.id) }
         ) {
             withAnimation(morphAnimation) { model.removeItem(item.id) }
         }
@@ -535,6 +557,19 @@ struct OtherformView: View {
 
             Spacer(minLength: 8)
 
+            if model.completionCount > 0 && !model.busy {
+                let verb = model.completionIsDownload ? "downloaded" : "saved"
+                Text(model.completionCount == 1 ? "1 file \(verb)" : "\(model.completionCount) files \(verb)")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .transition(.opacity)
+                    .task(id: model.completionID) {
+                        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { model.completionCount = 0 }
+                    }
+            }
+
             if hasOptions {
                 optionsButton
                     .transition(.opacity.combined(with: .scale(scale: 0.92)))
@@ -543,7 +578,6 @@ struct OtherformView: View {
             primaryActionButton
         }
         .animation(morphAnimation, value: hasOptions)
-        .animation(morphAnimation, value: model.busy)
 
         if #available(macOS 26, *) {
             GlassEffectContainer(spacing: 10) { content }
@@ -569,12 +603,17 @@ struct OtherformView: View {
         } label: {
             TablerIcon(glyph: .adjustmentsHorizontal, size: 15, strokeWidth: 1.85)
         }
-        .buttonStyle(TactileGlassButtonStyle(iconOnly: true, selected: showingOptions || model.stripMetadata || model.limitKB > 0))
-        .accessibilityLabel("Conversion options")
-        .help("Conversion options")
+        .buttonStyle(TactileGlassButtonStyle(
+            iconOnly: true,
+            selected: showingOptions || model.stripMetadata || (model.hasPendingLinks ? model.downloadQuality != .best : model.limitKB > 0)
+        ))
+        .accessibilityLabel(model.hasPendingLinks ? "Download options" : "Conversion options")
         .disabled(model.busy)
         .popover(isPresented: $showingOptions, arrowEdge: .top) {
             OptionsView(model: model)
+        }
+        .onChange(of: showingOptions) { _, open in
+            model.isOptionsPopoverOpen = open
         }
 
         if #available(macOS 26, *) {
@@ -584,52 +623,45 @@ struct OtherformView: View {
         }
     }
 
-    @ViewBuilder
+    // Keep the same control and hit region through fast start/finish transitions.
+    // Replacing the button with a matched glass sibling can leave the old hit target active.
     private var primaryActionButton: some View {
-        if model.busy {
-            let stopBtn = Button {
+        let label: String = {
+            if model.busy { return "Stop" }
+            if model.autoStartAfterLoad { return model.hasPendingLinks ? "Download…" : "Starting…" }
+            if model.hasPendingLinks {
+                if model.hasLocalFiles && primaryHovered { return "Download items first" }
+                return model.pendingLinkCount > 1 ? "Download \(model.pendingLinkCount)" : "Download"
+            }
+            if model.hasConversions { return "Convert Again" }
+            if model.target == Model.mergePDFTargetID || model.target == Model.mergeTIFFTargetID { return "Merge" }
+            if model.target == Model.mergeGIFTargetID { return "Create GIF" }
+            return model.items.count > 1 ? "Convert \(model.items.count)" : "Convert"
+        }()
+        return Button {
+            if model.busy {
                 model.cancellation?.cancel()
-            } label: {
-                HStack(spacing: 6) {
-                    TablerIcon(glyph: .playerStop, size: 12, strokeWidth: 2.1)
-                    Text("Stop")
-                }
-                .frame(width: 96)
-            }
-            .buttonStyle(TactileGlassButtonStyle())
-            .keyboardShortcut(.cancelAction)
-            .accessibilityLabel("Stop conversion")
-
-            if #available(macOS 26, *) {
-                stopBtn.glassEffectID("primary-action", in: glassNS)
             } else {
-                stopBtn
+                model.triggerPrimaryAction()
             }
-        } else {
-            let labelText: String = {
-                if model.pending == 0 { return "Convert Again" }
-                if model.target == Model.mergePDFTargetID { return "Merge" }
-                return model.pending > 1 ? "Convert \(model.pending)" : "Convert"
-            }()
-            let convertBtn = Button {
-                withAnimation(morphAnimation) { model.start() }
-            } label: {
-                Text(labelText)
-                    .contentTransition(reduceMotion ? .identity : .numericText())
+        } label: {
+            HStack(spacing: 6) {
+                if model.busy {
+                    TablerIcon(glyph: .playerStop, size: 12, strokeWidth: 2.1)
+                }
+                Text(label)
                     .monospacedDigit()
                     .lineLimit(1)
-                    .frame(width: model.pending == 0 ? 112 : 96)
+                    .contentTransition(reduceMotion ? .identity : .interpolate)
             }
-            .buttonStyle(TactileGlassButtonStyle(prominent: true))
-            .keyboardShortcut(.defaultAction)
-            .disabled(model.invalidOptions || model.target.isEmpty || model.updatingStatus != nil)
-
-            if #available(macOS 26, *) {
-                convertBtn.glassEffectID("primary-action", in: glassNS)
-            } else {
-                convertBtn
-            }
+            .frame(minWidth: 112)
         }
+        .buttonStyle(TactileGlassButtonStyle(prominent: !model.busy))
+        .keyboardShortcut(model.busy ? .cancelAction : .defaultAction)
+        .accessibilityLabel(model.busy ? (model.hasPendingLinks ? "Stop download" : "Stop conversion") : label)
+        .disabled(!model.busy && (model.updatingStatus != nil || (!model.hasPendingLinks && (model.invalidOptions || model.target.isEmpty))))
+        .onHover { primaryHovered = $0 }
+        .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: label)
     }
 
     // MARK: - Inline Banners
@@ -684,6 +716,36 @@ struct OtherformView: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
                 .accessibilityLabel("Dismiss media tools prompt")
+            }
+        }
+    }
+
+    private func toolUpdateBanner(_ update: ToolUpdate) -> some View {
+        bannerChrome {
+            HStack(spacing: 8) {
+                TablerIcon(glyph: .arrowDownCircle, size: 14.5, strokeWidth: 1.9)
+                    .foregroundStyle(Color.accentColor)
+                Text(update.summaryText)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button("Update") { model.installAvailableToolUpdate() }
+                    .disabled(model.busy)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                Button {
+                    withAnimation(morphAnimation) {
+                        model.availableToolUpdate = nil
+                        model.updateWindowSize(animated: true)
+                    }
+                } label: {
+                    TablerIcon(glyph: .x, size: 12, strokeWidth: 2.2)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Dismiss tool update notice")
             }
         }
     }
@@ -753,7 +815,10 @@ private struct OutputDestinationButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var isCustom: Bool { model.outputDirectory != nil }
-    private var labelTitle: String { model.outputDirectory?.lastPathComponent ?? "Same folder" }
+    private var labelTitle: String {
+        if let dir = model.outputDirectory { return dir.lastPathComponent }
+        return model.hasPendingLinks ? "Downloads" : "Same folder"
+    }
 
     var body: some View {
         let primaryInk: Color = scheme == .dark ? Color.white.opacity(0.94) : Color.black.opacity(0.86)
@@ -792,7 +857,6 @@ private struct OutputDestinationButton: View {
         .onHover { hovered = $0 }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
         .accessibilityLabel("Output folder: \(labelTitle)")
-        .help(model.outputDirectory?.path ?? "Save beside each original file")
     }
 
     private func showMenu() {
@@ -1022,7 +1086,6 @@ private struct FormatSelectorGrid: View {
                 ) {
                     onSelect(format.id)
                 }
-                .help(format.name)
                 .transition(.opacity.combined(with: .scale(scale: 0.92)))
             }
         }
@@ -1177,7 +1240,7 @@ struct FormatChip: View {
                 let shape = Capsule(style: .continuous)
                 if !glass {
                     shape.fill(selected ? QueueGeometry.selection : Color.primary.opacity(hovered ? 0.085 : 0.045))
-                        .animation(.easeOut(duration: 0.16), value: selected)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: selected)
                 }
                 if contrast == .increased {
                     shape.strokeBorder(selected ? QueueGeometry.selection : Color.secondary, lineWidth: 1)
@@ -1261,7 +1324,7 @@ struct OptionsView: View {
     @State private var sheets: [String] = []
     @State private var estimate: String?
     private var estimateKey: String {
-        "\(model.activeFiles.first?.id.uuidString ?? "")-\(model.target)-\(model.quality)-\(model.maxDimension)-\(model.limitKB)-\(model.losslessWebP)"
+        "\(model.activeFiles.first?.url.path ?? "")-\(model.target)-\(model.quality)-\(model.maxDimension)-\(model.limitKB)-\(model.losslessWebP)"
     }
 
     private func option(_ title: String, _ setting: Binding<Bool>) -> some View {
@@ -1312,7 +1375,7 @@ struct OptionsView: View {
             if let first = model.activeFiles.first, model.activeFiles.count == 1 {
                 Divider()
                 HStack {
-                    Text("Original  " + first.fileSizeText)
+                    Text("Input  " + first.fileSizeText)
                     Spacer()
                     Text(estimate ?? (model.limitKB > 0 ? "Limit: " + model.limitText + (model.limitUnit == 1 ? " KB" : " MB") : ""))
                         .contentTransition(reduceMotion ? .identity : .numericText())
@@ -1347,12 +1410,48 @@ struct OptionsView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 14) {
+                if model.hasPendingLinks {
+                HStack {
+                    Text("Download")
+                        .font(.system(size: 14, weight: .semibold))
+                    Spacer()
+                    Text("WEB MEDIA")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack {
+                    Text("Quality")
+                    Spacer()
+                    Picker("Download quality", selection: $model.downloadQuality) {
+                        ForEach(DownloadQuality.allCases) { quality in
+                            Text(quality.label).tag(quality)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 146)
+                }
+
+                option("Strip metadata", $model.stripMetadata)
+
+                Text("Saves to \(model.outputDirectory?.lastPathComponent ?? "Downloads") in a QuickTime-playable format.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
             HStack {
                 Text(model.hasWorkbook ? "Export" : "Options")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
-                Text(model.target == Model.mergePDFTargetID ? "PDF" : model.target.uppercased())
+                Text(
+                    model.target == Model.mergePDFTargetID ? "PDF" :
+                    model.target == Model.mergeTIFFTargetID ? "TIFF" :
+                    model.target == Model.mergeGIFTargetID ? "Animated GIF" :
+                    model.target == "sheet" ? "Contact Sheet" :
+                    model.target.uppercased()
+                )
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
@@ -1374,7 +1473,7 @@ struct OptionsView: View {
                             .accessibilityLabel("Sheet number, blank for all sheets")
                     }
                 }
-                .task(id: model.activeFiles.first?.id) {
+                .task(id: model.activeFiles.first?.url) {
                     sheets = []
                     guard model.activeFiles.count == 1, let url = model.activeFiles.first?.url else { return }
                     let names = await Task.detached(priority: .utility) { DataEngine.sheetNames(url) }.value
@@ -1424,17 +1523,14 @@ struct OptionsView: View {
 
             if hasImage || hasVideo || hasAudio || hasPDF {
                 option("Strip metadata (EXIF & GPS)", $model.stripMetadata)
-                    .help("Remove camera EXIF, GPS location, and container tags from output files")
             }
 
             if hasImage {
                 option("First frame only", $model.firstFrame)
-                    .help("Use the first frame of an animated or multipage image")
             }
 
             if hasAudio && outputImage {
                 option("Spectrogram view", $model.spectrogram)
-                    .help("Render a frequency spectrogram instead of a waveform")
             }
 
             if hasPDF {
@@ -1449,32 +1545,38 @@ struct OptionsView: View {
                     .labelsHidden()
                     .frame(width: 136)
                 }
-                HStack(spacing: 8) {
-                    Text("Pages")
-                    Spacer()
-                    TextField("1", value: $model.firstPage, formatter: Self.numberFormatter)
+                if !Model.isMergeTarget(model.target) {
+                    HStack(spacing: 8) {
+                        Text("Pages")
+                        Spacer()
+                        TextField("1", value: $model.firstPage, formatter: Self.numberFormatter)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 48)
+                            .accessibilityLabel("First page")
+                        Text("–").foregroundStyle(.secondary)
+                        TextField(
+                            "All",
+                            text: Binding(
+                                get: { model.lastPage == 0 ? "" : String(model.lastPage) },
+                                set: { model.lastPage = Int($0) ?? 0 }
+                            )
+                        )
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 48)
-                        .accessibilityLabel("First page")
-                    Text("–").foregroundStyle(.secondary)
-                    TextField(
-                        "All",
-                        text: Binding(
-                            get: { model.lastPage == 0 ? "" : String(model.lastPage) },
-                            set: { model.lastPage = Int($0) ?? 0 }
-                        )
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 48)
-                    .accessibilityLabel("Last page, blank for all")
+                        .accessibilityLabel("Last page, blank for all")
+                    }
                 }
             }
+            }
+            }
+            .padding(18)
+            .fixedSize(horizontal: false, vertical: true)
         }
         .font(.system(size: 13))
         .toggleStyle(.switch)
         .controlSize(.small)
-        .padding(18)
         .frame(width: 326)
+        .frame(maxHeight: min(520, max(240, (model.window?.screen?.visibleFrame.height ?? 720) - 140)))
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: model.losslessWebP)
         .disabled(model.busy)
     }
